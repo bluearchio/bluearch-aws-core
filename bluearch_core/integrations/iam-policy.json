@@ -1,0 +1,178 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "BlueArchCoreBootstrapReadOnly",
+      "Effect": "Allow",
+      "Action": [
+        "sts:GetCallerIdentity",
+        "cloudformation:DescribeStacks",
+        "cloudformation:DescribeStackSet",
+        "cloudformation:ListStacks",
+        "cloudformation:ListStackSets",
+        "cloudformation:GetTemplate",
+        "organizations:ListAccounts",
+        "organizations:DescribeOrganization",
+        "ec2:DescribeRegions",
+        "ec2:DescribeInstances",
+        "ec2:DescribeVolumes",
+        "ec2:DescribeSecurityGroups",
+        "s3:ListAllMyBuckets",
+        "s3:GetBucketLocation",
+        "s3:GetBucketTagging",
+        "lambda:ListFunctions",
+        "lambda:ListTags",
+        "rds:DescribeDBInstances",
+        "rds:DescribeDBClusters",
+        "rds:ListTagsForResource",
+        "dynamodb:ListTables",
+        "dynamodb:DescribeTable",
+        "dynamodb:ListTagsOfResource",
+        "ecs:ListClusters",
+        "ecs:DescribeClusters",
+        "elasticloadbalancing:DescribeLoadBalancers",
+        "elasticloadbalancing:DescribeTags",
+        "sns:ListTopics",
+        "sns:ListTagsForResource",
+        "sqs:ListQueues",
+        "sqs:GetQueueAttributes",
+        "sqs:ListQueueTags",
+        "cloudwatch:DescribeAlarms",
+        "eks:ListClusters",
+        "eks:DescribeCluster",
+        "elasticache:DescribeCacheClusters",
+        "elasticache:ListTagsForResource",
+        "iam:ListRoles",
+        "iam:ListUsers",
+        "cloudfront:ListDistributions",
+        "cloudfront:ListTagsForResource",
+        "cloudtrail:DescribeTrails",
+        "cloudtrail:ListTags",
+        "config:DescribeConfigurationRecorders",
+        "acm:ListCertificates",
+        "acm:DescribeCertificate",
+        "acm:ListTagsForCertificate",
+        "kms:ListKeys",
+        "kms:DescribeKey",
+        "kms:ListResourceTags",
+        "guardduty:ListDetectors",
+        "guardduty:GetDetector",
+        "securityhub:DescribeHub",
+        "route53:ListHostedZones",
+        "elasticfilesystem:DescribeFileSystems",
+        "elasticfilesystem:DescribeTags",
+        "redshift:DescribeClusters",
+        "redshift:DescribeTags"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "BlueArchCoreCloudFormationSetup",
+      "Effect": "Allow",
+      "Action": [
+        "cloudformation:CreateStack",
+        "cloudformation:UpdateStack",
+        "cloudformation:DeleteStack",
+        "cloudformation:CreateStackSet",
+        "cloudformation:UpdateStackSet",
+        "cloudformation:DeleteStackSet",
+        "cloudformation:CreateStackInstances",
+        "cloudformation:UpdateStackInstances",
+        "cloudformation:DeleteStackInstances",
+        "cloudformation:DescribeStackEvents",
+        "cloudformation:DescribeStackSetOperation",
+        "cloudformation:ListStackInstances",
+        "cloudformation:ActivateOrganizationsAccess"
+      ],
+      "Resource": [
+        "arn:aws:cloudformation:*:*:stack/BlueArch*/*",
+        "arn:aws:cloudformation:*:*:stack/TagManager*/*",
+        "arn:aws:cloudformation:*:*:stackset/BlueArch*:*",
+        "arn:aws:cloudformation:*:*:stackset/TagManager*:*"
+      ]
+    },
+    {
+      "Sid": "BlueArchCoreIAMSetup",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:UpdateRole",
+        "iam:DeleteRole",
+        "iam:GetRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PassRole",
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:CreatePolicy",
+        "iam:DeletePolicy",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicyVersion",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": [
+        "arn:aws:iam::*:role/BlueArch*",
+        "arn:aws:iam::*:role/TagManager*",
+        "arn:aws:iam::*:policy/BlueArch*",
+        "arn:aws:iam::*:policy/TagManager*"
+      ]
+    },
+    {
+      "Sid": "BlueArchCoreCURSetup",
+      "Effect": "Allow",
+      "Action": [
+        "cur:DescribeReportDefinitions",
+        "cur:PutReportDefinition",
+        "cur:DeleteReportDefinition",
+        "cur:ModifyReportDefinition",
+        "glue:GetDatabase",
+        "glue:GetDatabases",
+        "glue:CreateDatabase",
+        "glue:UpdateDatabase",
+        "glue:DeleteDatabase",
+        "glue:GetCrawler",
+        "glue:CreateCrawler",
+        "glue:UpdateCrawler",
+        "glue:DeleteCrawler",
+        "glue:StartCrawler"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "BlueArchCoreCURBucketSetup",
+      "Effect": "Allow",
+      "Action": [
+        "s3:CreateBucket",
+        "s3:GetBucketLocation",
+        "s3:GetBucketPolicy",
+        "s3:PutBucketPolicy",
+        "s3:PutBucketEncryption",
+        "s3:PutLifecycleConfiguration",
+        "s3:PutBucketPublicAccessBlock",
+        "s3:ListBucket",
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::*cur*",
+        "arn:aws:s3:::*cur*/*",
+        "arn:aws:s3:::*cost*",
+        "arn:aws:s3:::*cost*/*"
+      ]
+    },
+    {
+      "Sid": "BlueArchCoreResourceGroupSetup",
+      "Effect": "Allow",
+      "Action": [
+        "resource-groups:CreateGroup",
+        "resource-groups:UpdateGroupQuery",
+        "resource-groups:DeleteGroup",
+        "resource-groups:GetGroup",
+        "resource-groups:ListGroupResources"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+"""Bundled CloudFormation templates."""
+

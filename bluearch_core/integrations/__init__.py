@@ -1,0 +1,2 @@
+"""Bundled integration artifacts."""
+

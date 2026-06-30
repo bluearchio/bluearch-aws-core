@@ -1,0 +1,57 @@
+# bluearch-aws-core
+
+`bluearch-aws-core` is the shared local runtime for the BlueArch AWS tools. It runs on loopback only, owns the local SQLite database, issues a local service token for product backends, and centralizes setup, AWS account context, collectors, scans, templates, notifications, and product storage APIs.
+
+## What This Repo Is Not
+
+This repo is not a hosted auth service, analytics collector, commercial license service, or SaaS backend. It does not include BlueArch-hosted analytics, private release infrastructure, or internal deployment scripts.
+
+## How It Works With The Other Repos
+
+- `bluearch-aws-core` must be installed and started first.
+- `bluearch-aws-ops`, `bluearch-aws-tags`, and `bluearch-aws-governance` call core over `http://127.0.0.1:8094`.
+- Product backends authenticate to core with the local service token stored under `~/.bluearch-core/runtime/api-token`.
+- Users keep using their own AWS auth: profiles, AWS SSO, assume-role, and multi-account role setup.
+
+## Install
+
+```bash
+brew tap bluearchio/tap
+brew install bluearchio/tap/bluearch-aws-core
+bluearch-core start --daemon
+```
+
+From source:
+
+```bash
+python -m venv .venv
+. .venv/bin/activate
+pip install -e .
+bluearch-core start --daemon
+```
+
+## Local Development
+
+```bash
+. .venv/bin/activate
+bluearch-core start --host 127.0.0.1 --port 8094
+```
+
+Useful endpoints:
+
+- `GET /api/v1/core/health`
+- `GET /api/v1/setup/status`
+- `GET /api/v1/templates`
+- `GET /api/v1/account-context/current`
+- `GET /api/v1/storage/{namespace}/{table}`
+
+## Tests
+
+```bash
+python -m pytest
+python -m compileall bluearch_core
+```
+
+## Contributing
+
+Keep core local-only and API-only. Do not add hosted analytics, product sign-in, commercial licensing, private bucket URLs, internal AWS account IDs, or private release/signing automation. If a product needs new shared behavior, add it as a versioned local API and update the product `minimum_core_version`.

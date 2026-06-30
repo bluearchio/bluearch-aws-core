@@ -1,0 +1,1430 @@
+import os
+import sys
+import json
+from datetime import datetime, timezone
+
+from fastapi.testclient import TestClient
+
+
+def _clear_core_modules():
+    for name in list(sys.modules):
+        if name == "bluearch_core" or name.startswith("bluearch_core."):
+            sys.modules.pop(name)
+
+
+def _core_test_client(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    monkeypatch.setenv("BLUEARCH_CORE_TELEMETRY_AUTO_FLUSH", "0")
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app())
+    health = client.get("/api/v1/core/health")
+    assert health.status_code == 200
+
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    return client, {"Authorization": f"Bearer {token}"}
+
+
+def test_health_and_db_status(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app())
+    health = client.get("/api/v1/core/health")
+    assert health.status_code == 200
+    body = health.json()
+    assert body["service"] == "bluearch-core"
+    assert body["db_ready"] is True
+
+    status = client.get("/api/v1/core/db/status")
+    assert status.status_code == 200
+    assert "resources" in status.json()["tables"]
+
+
+def test_core_creates_shared_and_product_tables(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app())
+    response = client.get("/api/v1/core/db/status")
+    assert response.status_code == 200
+    tables = set(response.json()["tables"])
+    assert {
+        "resources",
+        "account_status",
+        "assume_role_configurations",
+        "event_sync_configuration",
+        "scan_jobs",
+        "notification_events",
+        "recommendations",
+        "recommendation_notes",
+        "alarms",
+        "misconfig_policies",
+        "log_scans",
+        "log_findings",
+        "tagging_rules",
+        "tagging_executions",
+        "tagging_audit_log",
+        "resource_lifecycle_policies",
+        "lifecycle_notifications",
+        "lifecycle_decisions",
+        "cloudwatch_alarms",
+        "alarm_audit_log",
+        "cur_configurations",
+        "cost_baselines",
+        "cost_anomaly_alerts",
+        "system_executions",
+        "governance_misconfig_catalog",
+        "governance_executable_mapping",
+    }.issubset(tables)
+
+
+def test_dependency_status_honors_minimum_version(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app())
+    compatible = client.get("/api/v1/core/dependency/status?app=bluearch&minimum_version=0.1.0")
+    assert compatible.status_code == 200
+    assert compatible.json()["compatible"] is True
+
+    incompatible = client.get("/api/v1/core/dependency/status?app=tag-manager&minimum_version=99.0.0")
+    assert incompatible.status_code == 200
+    assert incompatible.json()["compatible"] is False
+
+
+def test_dependency_status_accepts_development_core_sha(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.routers import core as core_router
+
+    monkeypatch.setattr(core_router, "__version__", "dd8574c")
+    client = TestClient(create_app())
+    response = client.get("/api/v1/core/dependency/status?app=bluearch&minimum_version=99.0.0")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["compatible"] is True
+    assert body["core_version"] == "dd8574c"
+    assert "development build" in body["message"]
+
+
+def test_tls_ca_bundle_is_persisted_for_daemon_child(tmp_path, monkeypatch):
+    _clear_core_modules()
+    core_home = tmp_path / "home"
+    source_bundle = tmp_path / "certifi" / "cacert.pem"
+    source_bundle.parent.mkdir()
+    source_bundle.write_text("test-ca", encoding="utf-8")
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(core_home))
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+
+    import certifi
+
+    monkeypatch.setattr(certifi, "where", lambda: str(source_bundle))
+
+    from bluearch_core.tls import configure_tls_ca_bundle
+
+    bundle = configure_tls_ca_bundle()
+    target = core_home / "runtime" / "cacert.pem"
+
+    assert bundle == str(target)
+    assert target.read_text(encoding="utf-8") == "test-ca"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert os.environ["REQUESTS_CA_BUNDLE"] == str(target)
+    assert os.environ["SSL_CERT_FILE"] == str(target)
+
+
+def test_daemon_server_command_uses_internal_entrypoint_for_packaged_runtime(monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli.sys, "executable", "/tmp/bluearch-core.bin")
+    monkeypatch.setattr(cli.sys, "frozen", False, raising=False)
+
+    assert cli._daemon_server_command("127.0.0.1", 8099) == [
+        "/tmp/bluearch-core.bin",
+        "run-server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8099",
+    ]
+
+
+def test_daemon_server_command_uses_uvicorn_for_python_runtime(monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli.sys, "executable", "/tmp/python")
+    monkeypatch.setattr(cli.sys, "frozen", False, raising=False)
+
+    assert cli._daemon_server_command("127.0.0.1", 8099) == [
+        "/tmp/python",
+        "-m",
+        "uvicorn",
+        "bluearch_core.app:app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8099",
+        "--proxy-headers",
+    ]
+
+
+def test_local_startup_timeouts_use_env_overrides(monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setenv(cli.DAEMON_READY_TIMEOUT_ENV, "12.5")
+    assert cli._daemon_ready_timeout_seconds() == 12.5
+
+    monkeypatch.setenv(cli.DAEMON_READY_TIMEOUT_ENV, "invalid")
+    assert cli._daemon_ready_timeout_seconds() == cli.DEFAULT_DAEMON_READY_TIMEOUT_SECONDS
+
+    monkeypatch.setenv(cli.WEB_APP_VERSION_TIMEOUT_ENV, "22.5")
+    assert cli._web_app_version_timeout_seconds() == 22.5
+
+    monkeypatch.setenv(cli.WEB_APP_VERSION_TIMEOUT_ENV, "invalid")
+    assert cli._web_app_version_timeout_seconds() == cli.DEFAULT_WEB_APP_VERSION_TIMEOUT_SECONDS
+
+    monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "32.5")
+    assert cli._web_app_start_timeout_seconds() == 32.5
+
+    monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "invalid")
+    assert cli._web_app_start_timeout_seconds() == cli.DEFAULT_WEB_APP_START_TIMEOUT_SECONDS
+
+
+def test_accounts_status_uses_default_stackset_region(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    monkeypatch.delenv("BLUEARCH_STACKSET_REGION", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+
+    from botocore.exceptions import ClientError
+
+    from bluearch_core.app import create_app
+    from bluearch_core.routers import accounts
+
+    class RegionlessSession:
+        region_name = None
+
+    class FakeCloudFormation:
+        def describe_stack_set(self, StackSetName):
+            raise ClientError(
+                {"Error": {"Code": "StackSetNotFoundException", "Message": "not found"}},
+                "DescribeStackSet",
+            )
+
+    seen_regions = []
+
+    def fake_client(service_name, region_name=None):
+        assert service_name == "cloudformation"
+        seen_regions.append(region_name)
+        return FakeCloudFormation()
+
+    monkeypatch.setattr(accounts.boto3, "client", fake_client)
+    monkeypatch.setattr(accounts.boto3.session, "Session", RegionlessSession)
+
+    client = TestClient(create_app())
+    response = client.get("/api/v1/accounts/status")
+
+    assert response.status_code == 200
+    assert response.json() == {"exists": False, "instance_count": 0, "instances": []}
+    assert seen_regions == ["us-east-1"]
+
+
+def test_accounts_status_degrades_when_aws_credentials_are_unavailable(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from botocore.exceptions import NoCredentialsError
+
+    from bluearch_core.app import create_app
+    from bluearch_core.routers import accounts
+
+    class FakeCloudFormation:
+        def describe_stack_set(self, StackSetName):
+            raise NoCredentialsError()
+
+    def fake_client(service_name, region_name=None):
+        assert service_name == "cloudformation"
+        assert region_name == "us-east-1"
+        return FakeCloudFormation()
+
+    monkeypatch.setattr(accounts.boto3, "client", fake_client)
+
+    client = TestClient(create_app())
+    response = client.get("/api/v1/accounts/status")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["exists"] is False
+    assert body["instance_count"] == 0
+    assert body["instances"] == []
+    assert body["unavailable"] is True
+    assert "Unable to locate credentials" in body["unavailable_reason"]
+
+
+def test_setup_validate_reports_aws_identity_and_service_token(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    class FakeSTS:
+        def get_caller_identity(self):
+            return {
+                "Account": "123456789012",
+                "Arn": "arn:aws:iam::123456789012:user/test",
+                "UserId": "test",
+            }
+
+    def fake_client(service_name, *args, **kwargs):
+        assert service_name == "sts"
+        return FakeSTS()
+
+    monkeypatch.setattr("boto3.client", fake_client)
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    ensure_service_token(PATHS.service_token_path)
+    client = TestClient(create_app())
+
+    response = client.get("/api/v1/setup/validate")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["overall"] == "degraded"
+    checks = {check["name"]: check for check in body["checks"]}
+    assert checks["AWS Credentials"]["details"]["identity"]["Account"] == "123456789012"
+    assert checks["Core Service Token"]["status"] == "ok"
+    assert checks["Assume Role"]["status"] == "warning"
+    assert checks["Multi-Account"]["status"] == "warning"
+
+
+def test_jobs_and_notifications_feed_return_core_records(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.database import NotificationEvent, ScanJob, get_session
+
+    with get_session() as session:
+        job = ScanJob(
+            id="job-1",
+            source="governance-hub",
+            status="running",
+            progress=25,
+            progress_message="Scanning",
+            services=["s3"],
+            regions=["us-east-1"],
+        )
+        notification = NotificationEvent(
+            source="cloudformation-template",
+            event_key="template-outdated",
+            severity="warning",
+            title="Template update available",
+            message="Update the deployed template",
+            payload={"setup_url": "/setup/multi-account"},
+        )
+        session.add(job)
+        session.add(notification)
+
+    client = TestClient(create_app())
+
+    jobs = client.get("/api/v1/jobs?job_type=scan")
+    assert jobs.status_code == 200
+    assert jobs.json()[0]["id"] == "job-1"
+
+    job_detail = client.get("/api/v1/jobs/job-1")
+    assert job_detail.status_code == 200
+    assert job_detail.json()["source"] == "governance-hub"
+
+    notifications = client.get("/api/v1/notifications")
+    assert notifications.status_code == 200
+    assert notifications.json()[0]["payload"]["setup_url"] == "/setup/multi-account"
+
+
+def test_scan_jobs_normalizes_legacy_string_errors(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.database import ScanJob, get_session
+
+    with get_session() as session:
+        session.add(
+            ScanJob(
+                id="legacy-scan-1",
+                source="bluearch",
+                status="failed",
+                progress=80,
+                services=["lambda"],
+                regions=["us-east-1"],
+                result={"errors": ["lambda/us-east-1: collector failed"]},
+            )
+        )
+
+    client = TestClient(create_app())
+
+    response = client.get("/api/v1/scans/jobs")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body[0]["id"] == "legacy-scan-1"
+    assert body[0]["errors"] == [{"message": "lambda/us-east-1: collector failed"}]
+
+
+def test_core_start_cleanup_stops_known_core_processes(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.config import PATHS
+    from bluearch_core import cli
+
+    PATHS.ensure()
+    PATHS.pid_path.write_text("123", encoding="utf-8")
+    running = {123, 456}
+    stopped = []
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {456})
+    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: False)
+    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: pid in {123, 456})
+    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: bool(pid in running) if pid is not None else False)
+
+    def fake_terminate(pid):
+        stopped.append(pid)
+        running.discard(pid)
+
+    monkeypatch.setattr(cli, "_terminate_process", fake_terminate)
+
+    cli._stop_known_core_servers(8094)
+
+    assert stopped == [123, 456]
+    assert not PATHS.pid_path.exists()
+
+
+def test_core_start_cleanup_leaves_unrelated_listener(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.config import PATHS
+    from bluearch_core import cli
+
+    PATHS.ensure()
+    stopped = []
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {999})
+    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: False)
+    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: False)
+    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: pid == 999)
+    monkeypatch.setattr(cli, "_terminate_process", lambda pid: stopped.append(pid))
+
+    cli._stop_known_core_servers(8094)
+
+    assert stopped == []
+
+
+def test_core_start_cleanup_stops_health_checked_listener(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.config import PATHS
+    from bluearch_core import cli
+
+    PATHS.ensure()
+    running = {777}
+    stopped = []
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {777})
+    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: True)
+    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: False)
+    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: bool(pid in running) if pid is not None else False)
+
+    def fake_terminate(pid):
+        stopped.append(pid)
+        running.discard(pid)
+
+    monkeypatch.setattr(cli, "_terminate_process", fake_terminate)
+
+    cli._stop_known_core_servers(8094)
+
+    assert stopped == [777]
+
+
+def test_core_start_web_app_selection_accepts_aliases(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    selected = cli._selected_web_apps("bluearch-cli,tagmanager,cloud-governance")
+
+    assert [spec.key for spec in selected] == ["bluearch", "tag-manager", "governance-hub"]
+
+
+def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    commands = []
+    monkeypatch.setenv(cli.WEB_APP_VERSION_TIMEOUT_ENV, "20")
+    monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "30")
+
+    def fake_resolve(spec):
+        return f"/bin/{spec.key}"
+
+    class Result:
+        returncode = 0
+        stdout = "abcdef1\n"
+        stderr = ""
+
+    def fake_run(cmd, check=False, capture_output=False, text=False, env=None, timeout=None):
+        if cmd[1:] == ["--version"]:
+            assert capture_output is True
+            assert text is True
+            assert timeout == 20
+            assert env["BLUEARCH_CORE_VERSION_PROBE"] == "1"
+            return Result()
+        commands.append(cmd)
+        assert capture_output is True
+        assert text is True
+        assert timeout == 30
+        assert env["BLUEARCH_CORE_MANAGED_WEB_START"] == "1"
+        return Result()
+
+    monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+
+    results = cli._start_web_apps(selection="all", host="127.0.0.1")
+
+    expected_commands = [
+        [
+            "/bin/bluearch",
+            "web",
+            "start",
+            "--daemon",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8095",
+            "--no-browser",
+        ],
+        [
+            "/bin/tag-manager",
+            "web",
+            "start",
+            "--daemon",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8096",
+            "--no-browser",
+        ],
+        [
+            "/bin/governance-hub",
+            "web",
+            "start",
+            "--daemon",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8097",
+        ],
+    ]
+    assert {tuple(command) for command in commands} == {tuple(command) for command in expected_commands}
+    assert [result.status for result in results] == ["started", "started", "started"]
+
+
+def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "3")
+
+    class Result:
+        returncode = 0
+        stdout = "abcdef1\n"
+        stderr = ""
+
+    def fake_resolve(spec):
+        return f"/bin/{spec.key}"
+
+    def fake_run(cmd, check=False, capture_output=False, text=False, env=None, timeout=None):
+        if cmd[1:] == ["--version"]:
+            return Result()
+        if cmd[0] == "/bin/tag-manager":
+            exc = cli.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+            exc.stdout = ""
+            exc.stderr = ""
+            raise exc
+        return Result()
+
+    monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+
+    results = cli._start_web_apps(selection="all", host="127.0.0.1")
+
+    assert [result.status for result in results] == ["started", "failed", "started"]
+    assert "Timed out starting Tag Manager" in results[1].message
+
+
+def test_core_start_web_apps_reports_missing_products(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli, "_resolve_web_app_executable", lambda spec: None)
+
+    results = cli._start_web_apps(selection="all", host="127.0.0.1")
+
+    assert [result.status for result in results] == ["missing", "missing", "missing"]
+    assert results[0].spec.install_command == "brew install bluearchio/tap/bluearch-aws-ops"
+
+
+def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    commands = []
+
+    def fake_resolve(spec):
+        return f"/bin/{spec.key}"
+
+    class Result:
+        returncode = 0
+
+    def fake_run(cmd, check=False):
+        commands.append(cmd)
+        return Result()
+
+    monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    failures = cli._stop_web_apps(selection="all")
+
+    assert failures == 0
+    assert commands == [
+        ["/bin/bluearch", "web", "stop"],
+        ["/bin/tag-manager", "web", "stop"],
+        ["/bin/governance-hub", "web", "stop"],
+    ]
+
+
+def test_core_stop_stops_product_daemons_before_core(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    calls = []
+
+    def fake_stop_web_apps(selection):
+        calls.append(("web", selection))
+        return 0
+
+    def fake_stop_core(port, host):
+        calls.append(("core", port, host))
+        return [123]
+
+    monkeypatch.setattr(cli, "_stop_web_apps", fake_stop_web_apps)
+    monkeypatch.setattr(cli, "_stop_known_core_servers", fake_stop_core)
+
+    cli.stop(host="127.0.0.1", port=8094, web_apps="all")
+
+    assert calls == [("web", "all"), ("core", 8094, "127.0.0.1")]
+
+
+def test_template_registry_serves_known_template(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app())
+    response = client.get("/api/v1/system/templates/single_account_role.yaml")
+    assert response.status_code == 200
+    assert response.json()["name"] == "single_account_role.yaml"
+    content = response.json()["content"]
+    assert "AWSTemplateFormatVersion" in content
+    assert "__CLI_VERSION__" not in content
+
+
+def test_events_collector_naming_is_core_owned(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.infrastructure_deployer import MANAGEMENT_STACK_NAME, MANAGEMENT_STACK_NAMES
+    from bluearch_core.notifications import CLOUDFORMATION_TARGETS
+    from bluearch_core.template_registry import get_template_content
+
+    assert MANAGEMENT_STACK_NAME == "BlueArch-Events-Collector"
+    assert "BlueArchCLI-Management-Account-Resources" in MANAGEMENT_STACK_NAMES
+    assert any(
+        target["name"] == "BlueArch-Events-Collector"
+        and target["template"] == "management_account_resources.yaml"
+        for target in CLOUDFORMATION_TARGETS
+    )
+
+    management_template = get_template_content("management_account_resources.yaml")
+    cross_account_template = get_template_content("cross_account_stack.yaml")
+    assert "QueueName: BlueArch-Events-Collector" in management_template
+    assert "Name: BlueArch-Events-Collector-EC2Events" in management_template
+    assert "BlueArch-TagManager-EC2Events" not in management_template
+    assert "QueueName: BlueArch-Events-Collector" in cross_account_template
+    assert "Name: BlueArch-Events-Collector-IAMEvents" in cross_account_template
+
+
+def test_storage_requires_service_token(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    client = TestClient(create_app())
+    assert client.get("/api/v1/storage/bluearch/transitional-records").status_code == 401
+
+    token = ensure_service_token(PATHS.service_token_path)
+    response = client.put(
+        "/api/v1/storage/bluearch/transitional-records/rec-1",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"record_key": "rec-1", "payload": {"title": "Test"}},
+    )
+    assert response.status_code == 200
+    assert response.json()["payload"]["title"] == "Test"
+
+
+def test_typed_bluearch_recommendation_storage(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    client = TestClient(create_app())
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    create_response = client.post(
+        "/api/v1/storage/bluearch/recommendations",
+        headers=headers,
+        json={
+            "payload": {
+                "unique_id": "rec-unique-1",
+                "recommendation_type": "S3_PUBLIC_ACCESS",
+                "region_name": "us-east-1",
+                "account_id": "123456789012",
+                "account_name": "security",
+                "attributes": {"severity": "high"},
+            }
+        },
+    )
+    assert create_response.status_code == 200
+    created = create_response.json()
+    assert created["collection"] == "recommendations"
+    assert created["payload"]["unique_id"] == "rec-unique-1"
+    record_key = created["record_key"]
+
+    update_response = client.put(
+        f"/api/v1/storage/bluearch/recommendations/{record_key}",
+        headers=headers,
+        json={
+            "payload": {
+                "unique_id": "rec-unique-1",
+                "recommendation_type": "S3_PUBLIC_ACCESS",
+                "region_name": "us-east-1",
+                "account_id": "123456789012",
+                "attributes": {"severity": "medium"},
+            }
+        },
+    )
+    assert update_response.status_code == 200
+    assert update_response.json()["payload"]["attributes"]["severity"] == "medium"
+
+    list_response = client.get("/api/v1/storage/bluearch/recommendations", headers=headers)
+    assert list_response.status_code == 200
+    assert len(list_response.json()) == 1
+
+    filtered_response = client.get(
+        "/api/v1/storage/bluearch/recommendations?filter=recommendation_type%3DS3_PUBLIC_ACCESS&limit=5000",
+        headers=headers,
+    )
+    assert filtered_response.status_code == 200
+    assert filtered_response.json()[0]["payload"]["unique_id"] == "rec-unique-1"
+
+
+def test_typed_tag_manager_rule_storage(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    client = TestClient(create_app())
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/storage/tag-manager/tagging-rules",
+        headers=headers,
+        json={
+            "payload": {
+                "name": "RequireOwner",
+                "description": "Require Owner on S3 buckets",
+                "resource_types": ["AWS::S3::Bucket"],
+                "conditions": [{"field": "tags.Owner", "operator": "not_exists"}],
+                "tag_templates": {"Owner": "platform"},
+                "priority": 10,
+                "enabled": True,
+            }
+        },
+    )
+    assert response.status_code == 200
+    created = response.json()
+    assert created["collection"] == "tagging-rules"
+    assert created["payload"]["resource_types"] == ["AWS::S3::Bucket"]
+    assert created["payload"]["tag_templates"]["Owner"] == "platform"
+
+    get_response = client.get(
+        f"/api/v1/storage/tag-manager/tagging-rules/{created['record_key']}",
+        headers=headers,
+    )
+    assert get_response.status_code == 200
+    assert get_response.json()["payload"]["name"] == "RequireOwner"
+
+
+def test_typed_account_context_storage_boolean_filter(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    client = TestClient(create_app())
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    response = client.post(
+        "/api/v1/storage/core/account-context",
+        headers=headers,
+        json={
+            "payload": {
+                "account_id": "123456789012",
+                "account_alias": "sandbox",
+                "aws_profile": "sample-sso",
+                "region": "us-east-1",
+                "user_arn": "arn:aws:iam::123456789012:user/test",
+                "is_current": True,
+            }
+        },
+    )
+    assert response.status_code == 200
+
+    filtered = client.get(
+        "/api/v1/storage/core/account-context?filter=is_current%3Dtrue",
+        headers=headers,
+    )
+    assert filtered.status_code == 200
+    rows = filtered.json()
+    assert len(rows) == 1
+    assert rows[0]["payload"]["account_id"] == "123456789012"
+
+
+def test_cloudformation_template_warning_detector(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from botocore.exceptions import ClientError
+    from bluearch_core.app import create_app
+
+    class FakeCloudFormation:
+        def describe_stack_set(self, StackSetName):
+            if StackSetName != "BlueArchCLI-CrossAccount-Infrastructure":
+                raise ClientError(
+                    {"Error": {"Code": "StackSetNotFoundException", "Message": "not found"}},
+                    "DescribeStackSet",
+                )
+            return {
+                "StackSet": {
+                    "StackSetName": StackSetName,
+                    "Status": "ACTIVE",
+                    "Tags": [{"Key": "bluearch:version", "Value": "v0.0.1"}],
+                }
+            }
+
+        def describe_stacks(self, StackName):
+            raise ClientError(
+                {"Error": {"Code": "ValidationError", "Message": "not found"}},
+                "DescribeStacks",
+            )
+
+    def fake_client(service_name, region_name=None):
+        assert service_name == "cloudformation"
+        return FakeCloudFormation()
+
+    monkeypatch.setattr("boto3.client", fake_client)
+    client = TestClient(create_app())
+    response = client.get("/api/v1/notifications?refresh=true")
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body) == 1
+    assert body[0]["source"] == "cloudformation-template"
+    assert body[0]["payload"]["setup_url"] == "/setup/multi-account"
+
+
+def test_legacy_import_copies_unknown_table(tmp_path, monkeypatch):
+    import sqlite3
+
+    _clear_core_modules()
+    core_home = tmp_path / "home"
+    legacy = tmp_path / "legacy.db"
+    with sqlite3.connect(legacy) as conn:
+        conn.execute("CREATE TABLE product_table (id TEXT PRIMARY KEY, payload TEXT)")
+        conn.execute("INSERT INTO product_table VALUES ('1', 'value')")
+
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(core_home))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(core_home / "data" / "core.db"))
+
+    from bluearch_core.migrations import migrate_database
+    from bluearch_core.config import PATHS
+
+    results = migrate_database(import_legacy=True, legacy_paths=[legacy])
+    assert results[0].imported is True
+
+    with sqlite3.connect(PATHS.db_path) as conn:
+        row = conn.execute("SELECT payload FROM product_table WHERE id='1'").fetchone()
+    assert row[0] == "value"
+
+
+def test_legacy_import_merges_bluearch_and_tag_manager_tables(tmp_path, monkeypatch):
+    import sqlite3
+
+    _clear_core_modules()
+    core_home = tmp_path / "home"
+    legacy = tmp_path / "legacy_product.db"
+    with sqlite3.connect(legacy) as conn:
+        conn.execute(
+            """
+            CREATE TABLE resources (
+                id TEXT PRIMARY KEY,
+                resource_arn TEXT UNIQUE,
+                resource_type TEXT,
+                service_name TEXT,
+                region TEXT,
+                account_id TEXT,
+                resource_id TEXT,
+                discovered_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO resources (
+                id, resource_arn, resource_type, service_name, region,
+                account_id, resource_id, discovered_at
+            ) VALUES (
+                'res-1', 'arn:aws:s3:::bluearch-test', 'AWS::S3::Bucket', 's3',
+                'us-east-1', '123456789012', 'bluearch-test', '2026-01-01T00:00:00'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE recommendations (
+                id TEXT PRIMARY KEY,
+                unique_id TEXT UNIQUE,
+                recommendation_type TEXT,
+                region_name TEXT,
+                account_id TEXT,
+                attributes TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO recommendations (
+                id, unique_id, recommendation_type, region_name, account_id, attributes
+            ) VALUES (
+                'rec-1', 'unique-rec-1', 'S3_PUBLIC_ACCESS', 'us-east-1',
+                '123456789012', '{"severity": "high"}'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE tagging_rules (
+                id TEXT PRIMARY KEY,
+                name TEXT UNIQUE,
+                resource_types TEXT NOT NULL,
+                conditions TEXT NOT NULL,
+                tag_templates TEXT NOT NULL,
+                enabled INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tagging_rules (
+                id, name, resource_types, conditions, tag_templates, enabled, created_at
+            ) VALUES (
+                'rule-1', 'RequireOwner', '["AWS::S3::Bucket"]', '[]',
+                '{"Owner": "platform"}', 1, '2026-01-01T00:00:00'
+            )
+            """
+        )
+
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(core_home))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(core_home / "data" / "core.db"))
+
+    from bluearch_core.config import PATHS
+    from bluearch_core.migrations import migrate_database
+
+    results = migrate_database(import_legacy=True, legacy_paths=[legacy])
+    assert results[0].imported is True
+    assert results[0].tables_seen == 3
+
+    with sqlite3.connect(PATHS.db_path) as conn:
+        assert conn.execute("SELECT count(*) FROM resources").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM recommendations").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM tagging_rules").fetchone()[0] == 1
+
+    second = migrate_database(import_legacy=True, legacy_paths=[legacy])
+    assert second[0].imported is False
+
+
+def test_inventory_scan_upserts_resources(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    class FakePaginator:
+        def __init__(self, pages):
+            self.pages = pages
+
+        def paginate(self, **_kwargs):
+            return self.pages
+
+    class FakeSTS:
+        def get_caller_identity(self):
+            return {"Account": "123456789012"}
+
+    class FakeEC2:
+        def get_paginator(self, operation):
+            pages = {
+                "describe_instances": [
+                    {
+                        "Reservations": [
+                            {
+                                "Instances": [
+                                    {
+                                        "InstanceId": "i-123",
+                                        "InstanceType": "t3.micro",
+                                        "State": {"Name": "running"},
+                                        "Tags": [{"Key": "Name", "Value": "core-test"}],
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                ],
+                "describe_volumes": [{"Volumes": []}],
+                "describe_security_groups": [{"SecurityGroups": []}],
+            }
+            return FakePaginator(pages[operation])
+
+    class FakeS3:
+        def list_buckets(self):
+            return {"Buckets": [{"Name": "core-bucket"}]}
+
+        def get_bucket_location(self, Bucket):
+            return {"LocationConstraint": None}
+
+        def get_bucket_tagging(self, Bucket):
+            return {"TagSet": [{"Key": "Owner", "Value": "platform"}]}
+
+    class FakeSession:
+        def __init__(self, profile_name=None):
+            self.profile_name = profile_name
+
+        def client(self, service_name, region_name=None):
+            clients = {
+                "sts": FakeSTS(),
+                "ec2": FakeEC2(),
+                "s3": FakeS3(),
+            }
+            return clients[service_name]
+
+    monkeypatch.setattr("bluearch_core.collectors.boto3.Session", FakeSession)
+
+    from bluearch_core.collectors import run_inventory_scan
+    from bluearch_core.database import Resource, get_session
+
+    result = run_inventory_scan(services=["ec2", "s3"], regions=["us-east-1"])
+
+    assert result.resources_found == 2
+    assert result.resources_written == 2
+    with get_session() as session:
+        rows = session.query(Resource).order_by(Resource.service_name).all()
+        assert [row.service_name for row in rows] == ["ec2", "s3"]
+        assert rows[0].current_tags["Name"] == "core-test"
+        assert rows[1].current_tags["Owner"] == "platform"
+
+
+def test_resource_endpoints_support_product_shapes(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.database import Resource, get_session
+
+    with get_session() as session:
+        session.add(
+            Resource(
+                resource_arn="arn:aws:s3:::core-shape-test",
+                resource_type="AWS::S3::Bucket",
+                service_name="s3",
+                region="us-east-1",
+                account_id="123456789012",
+                resource_id="core-shape-test",
+                current_tags={"Owner": "platform"},
+                metadata_json={"encrypted": True},
+            )
+        )
+
+    client = TestClient(create_app())
+    listing = client.get("/api/v1/resources?service_name=s3&page=1&page_size=10")
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["page"] == 1
+    assert body["page_size"] == 10
+    assert body["items"][0]["metadata_json"]["encrypted"] is True
+
+    summary = client.get("/api/v1/resources/summary")
+    assert summary.status_code == 200
+    assert summary.json()["by_service"][0] == {"service_name": "s3", "count": 1}
+
+    stats = client.get("/api/v1/resources/stats")
+    assert stats.status_code == 200
+    assert stats.json()["by_service"] == {"s3": 1}
+
+    by_arn = client.get("/api/v1/resources/by-arn?arn=arn%3Aaws%3As3%3A%3A%3Acore-shape-test")
+    assert by_arn.status_code == 200
+    assert by_arn.json()["resource_id"] == "core-shape-test"
+
+
+def test_governance_catalog_import_and_filtering(tmp_path, monkeypatch):
+    import json
+
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    catalog_dir = tmp_path / "catalog-source" / "data" / "by-service"
+    catalog_dir.mkdir(parents=True)
+    (catalog_dir / "s3.json").write_text(
+        json.dumps(
+            {
+                "service": "s3",
+                "count": 2,
+                "misconfigurations": [
+                    {
+                        "id": "s3-executable",
+                        "service_name": "s3",
+                        "scenario": "S3 bucket is public",
+                        "risk_detail": "security",
+                        "risk_value": 3,
+                    },
+                    {
+                        "id": "s3-unsupported",
+                        "service_name": "s3",
+                        "scenario": "S3 usage pattern needs review",
+                        "risk_detail": "operations",
+                        "risk_value": 1,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    client = TestClient(create_app())
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    blocked = client.get("/api/v1/governance/catalog")
+    assert blocked.status_code == 401
+
+    imported = client.post(
+        "/api/v1/governance/catalog/import",
+        headers=headers,
+        json={
+            "source_path": str(tmp_path / "catalog-source"),
+            "executable_mapping": {
+                "s3-executable": {
+                    "executable": True,
+                    "evaluator_key": "s3-public",
+                    "resource_types": ["s3_bucket"],
+                }
+            },
+        },
+    )
+    assert imported.status_code == 200
+    assert imported.json()["entries_imported"] == 2
+
+    listing = client.get("/api/v1/governance/catalog?service=s3&executable=true", headers=headers)
+    assert listing.status_code == 200
+    body = listing.json()
+    assert body["total"] == 1
+    assert body["entries"][0]["catalog_id"] == "s3-executable"
+    assert body["entries"][0]["selectable"] is True
+    assert body["entries"][0]["resource_requirements"]["resource_types"] == ["s3_bucket"]
+
+    summary = client.get("/api/v1/governance/catalog/summary", headers=headers)
+    assert summary.status_code == 200
+    assert summary.json()["total"] == 2
+    assert summary.json()["executable"] == 1
+
+    imported_again = client.post(
+        "/api/v1/governance/catalog/import",
+        headers=headers,
+        json={"source_path": str(tmp_path / "catalog-source")},
+    )
+    assert imported_again.status_code == 200
+    summary_after_reimport = client.get("/api/v1/governance/catalog/summary", headers=headers)
+    assert summary_after_reimport.json()["executable"] == 1
+
+
+def test_runtime_mutations_require_service_token(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    def fake_deploy(job, accounts=None, organizational_units=None, regions=None, force_recreate=False):
+        job.update_progress(50, "fake deploy")
+        return {
+            "success": True,
+            "accounts": accounts or [],
+            "organizational_units": organizational_units or [],
+            "regions": regions or [],
+            "force_recreate": force_recreate,
+        }
+
+    def fake_cur_deploy(job, bucket_name=None, report_name="tag-manager-cur"):
+        job.update_progress(50, "fake cur deploy")
+        return {
+            "success": True,
+            "bucket_name": bucket_name,
+            "report_name": report_name,
+            "stack_name": "BlueArchCUR",
+        }
+
+    monkeypatch.setattr("bluearch_core.routers.accounts.deploy_cross_account", fake_deploy)
+    monkeypatch.setattr("bluearch_core.routers.infrastructure.deploy_cur_stack", fake_cur_deploy)
+
+    client = TestClient(create_app())
+    assert client.post("/api/v1/accounts/deploy").status_code == 401
+    assert client.post("/api/v1/infrastructure/stacks/cost-reports/deploy").status_code == 401
+    token = ensure_service_token(PATHS.service_token_path)
+    response = client.post(
+        "/api/v1/accounts/deploy",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "accounts": ["123456789012"],
+            "organizational_units": ["ou-abcd-12345678"],
+            "regions": ["us-east-1"],
+        },
+    )
+    assert response.status_code == 200
+    job_id = response.json()["job_id"]
+
+    job_response = client.get(f"/api/v1/jobs/{job_id}")
+    assert job_response.status_code == 200
+    body = job_response.json()
+    assert body["job_type"] == "multi_account_deploy"
+    assert body["status"] == "completed"
+    assert body["result"]["accounts"] == ["123456789012"]
+    assert body["result"]["organizational_units"] == ["ou-abcd-12345678"]
+
+    listing = client.get("/api/v1/jobs?job_type=multi_account_deploy")
+    assert listing.status_code == 200
+    assert listing.json()[0]["id"] == job_id
+
+    cur_response = client.post(
+        "/api/v1/infrastructure/stacks/cost-reports/deploy",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"bucket_name": "tag-manager-cur-123456789012", "report_name": "tag-manager-cur"},
+    )
+    assert cur_response.status_code == 200
+    cur_job_id = cur_response.json()["job_id"]
+    cur_job_response = client.get(f"/api/v1/jobs/{cur_job_id}")
+    assert cur_job_response.status_code == 200
+    cur_body = cur_job_response.json()
+    assert cur_body["job_type"] == "cur_deploy"
+    assert cur_body["status"] == "completed"
+    assert cur_body["result"]["stack_name"] == "BlueArchCUR"
+    assert cur_body["result"]["report_name"] == "tag-manager-cur"
+
+
+def test_event_sync_poll_updates_resource_tags(tmp_path, monkeypatch):
+    import json
+
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    deleted_messages = []
+
+    class FakeSQS:
+        def receive_message(self, **_kwargs):
+            return {
+                "Messages": [
+                    {
+                        "MessageId": "msg-1",
+                        "ReceiptHandle": "receipt-1",
+                        "Body": json.dumps(
+                            {
+                                "source": "aws.ec2",
+                                "detail": {
+                                    "eventName": "CreateTags",
+                                    "eventSource": "ec2.amazonaws.com",
+                                    "awsRegion": "us-east-1",
+                                    "recipientAccountId": "123456789012",
+                                    "eventTime": "2026-05-25T12:00:00Z",
+                                    "userIdentity": {"arn": "arn:aws:iam::123456789012:user/tester"},
+                                    "requestParameters": {
+                                        "resourcesSet": {"items": [{"resourceId": "i-123"}]},
+                                        "tagSet": {"items": [{"key": "Owner", "value": "platform"}]},
+                                    },
+                                },
+                            }
+                        ),
+                    }
+                ]
+            }
+
+        def delete_message(self, **kwargs):
+            deleted_messages.append(kwargs["ReceiptHandle"])
+
+    class FakeSession:
+        def client(self, service_name, region_name=None):
+            assert service_name == "sqs"
+            assert region_name == "us-east-1"
+            return FakeSQS()
+
+    monkeypatch.setattr("bluearch_core.event_sync.boto3.Session", FakeSession)
+
+    from bluearch_core.app import create_app
+    from bluearch_core.config import PATHS
+    from bluearch_core.database import EventSyncConfiguration, Resource, get_session
+    from bluearch_core.security import ensure_service_token
+
+    with get_session() as session:
+        session.add(
+            EventSyncConfiguration(
+                account_id="123456789012",
+                region="us-east-1",
+                queue_url="https://sqs.us-east-1.amazonaws.com/123456789012/BlueArch-Events",
+                queue_arn="arn:aws:sqs:us-east-1:123456789012:BlueArch-Events",
+                stack_name="BlueArchCLI-CrossAccount-Infrastructure",
+                sync_status="active",
+            )
+        )
+        session.add(
+            Resource(
+                resource_arn="arn:aws:ec2:us-east-1:123456789012:instance/i-123",
+                resource_type="AWS::EC2::Instance",
+                service_name="ec2",
+                region="us-east-1",
+                account_id="123456789012",
+                resource_id="i-123",
+                current_tags={"Name": "existing"},
+            )
+        )
+
+    client = TestClient(create_app())
+    token = ensure_service_token(PATHS.service_token_path)
+    response = client.post(
+        "/api/v1/event-tracking/poll",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"max_messages": 10, "wait_time_seconds": 0},
+    )
+    assert response.status_code == 200
+    assert response.json()["messages_processed"] == 1
+    assert response.json()["events_applied"] == 1
+    assert deleted_messages == ["receipt-1"]
+
+    with get_session() as session:
+        resource = session.query(Resource).filter_by(resource_id="i-123").one()
+        assert resource.current_tags["Name"] == "existing"
+        assert resource.current_tags["Owner"] == "platform"
+        assert resource.metadata_json["last_event"]["event_name"] == "CreateTags"
+        queue = session.query(EventSyncConfiguration).one()
+        assert queue.messages_processed == 1
+        assert queue.error_message is None

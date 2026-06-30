@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bluearch-aws-core"
+version = "0.1.4"
+description = "BlueArch shared local runtime for setup, inventory, scans, notifications, and product storage."
+requires-python = ">=3.10"
+dependencies = [
+    "boto3>=1.34.0",
+    "botocore>=1.34.0",
+    "fastapi>=0.110.0",
+    "pydantic>=2.0.0",
+    "requests>=2.31.0",
+    "rich>=13.0.0",
+    "sqlalchemy>=2.0.0",
+    "typer>=0.9.0",
+    "uvicorn>=0.27.0",
+]
+
+[project.scripts]
+bluearch-core = "bluearch_core.cli:app"
+
+[tool.setuptools.packages.find]
+include = ["bluearch_core*"]
+
+[tool.setuptools.package-data]
+bluearch_core = ["templates/*.yaml", "integrations/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"
