@@ -42,7 +42,7 @@ def get_template_metadata(template_name: str) -> dict:
     return {
         "name": template_name,
         "description": TEMPLATE_DESCRIPTIONS.get(template_name, ""),
-        "public_url": None,
+        "public_url": "",
         "version": __version__,
     }
 

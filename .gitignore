@@ -206,6 +206,8 @@ tempCodeRunnerFile.py
 
 # Ruff stuff:
 .ruff_cache/
+*.egg-info/
+.pytest_cache/
 
 # PyPI configuration file
 .pypirc

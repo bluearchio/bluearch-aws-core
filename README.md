@@ -37,6 +37,13 @@ bluearch-core start --daemon
 bluearch-core start --host 127.0.0.1 --port 8094
 ```
 
+Shortcut:
+
+```bash
+make setup
+make dev
+```
+
 Useful endpoints:
 
 - `GET /api/v1/core/health`
@@ -52,6 +59,22 @@ python -m pytest
 python -m compileall bluearch_core
 ```
 
+Shortcut:
+
+```bash
+make test
+```
+
+## Security And Privacy Defaults
+
+- Core binds to loopback by default.
+- Product backends authenticate with the local service token.
+- AWS credentials stay in the user's local AWS config/credential chain.
+- No BlueArch-hosted telemetry, hosted sign-in, license gates, or private release services are included.
+- Report suspected vulnerabilities privately; see `SECURITY.md`.
+
 ## Contributing
 
 Keep core local-only and API-only. Do not add hosted analytics, product sign-in, commercial licensing, private bucket URLs, internal AWS account IDs, or private release/signing automation. If a product needs new shared behavior, add it as a versioned local API and update the product `minimum_core_version`.
+
+See `CONTRIBUTING.md` for the full contribution workflow.
