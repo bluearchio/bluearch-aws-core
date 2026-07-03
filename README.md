@@ -112,6 +112,8 @@ gh attestation verify bluearch-core-linux-x86_64.tar.gz --repo bluearchio/bluear
 
 For macOS, run the same checksum and attestation checks against `bluearch-core-macos-arm64.zip`.
 
+Release workflows also open a pull request against `bluearchio/homebrew-tap` to update `bluearch-aws-core`. Configure `HOMEBREW_TAP_TOKEN_2` before cutting a public tag.
+
 ## Security And Privacy Defaults
 
 - Core binds to loopback by default.
