@@ -15,7 +15,7 @@ from ..infrastructure_deployer import deploy_cur_stack, update_infrastructure_co
 from ..jobs import submit_job
 from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/infrastructure", tags=["infrastructure"])
+router = APIRouter(prefix="/api/v1/infrastructure", tags=["infrastructure"], dependencies=[Depends(require_service_token)])
 
 STACKSET_NAMES = ("BlueArchCLI-CrossAccount-Infrastructure", "TagManagerCLI-CrossAccount-Infrastructure")
 MANAGEMENT_STACK_NAMES = (

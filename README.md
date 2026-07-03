@@ -44,6 +44,41 @@ make setup
 make dev
 ```
 
+### Run The Full Source Stack
+
+For local development across all four public repos, clone them as siblings:
+
+```text
+bluearch/
+  bluearch-aws-core/
+  bluearch-aws-ops/
+  bluearch-aws-tags/
+  bluearch-aws-governance/
+```
+
+Then create each repo's virtual environment once, and run the stack from core:
+
+```bash
+cd bluearch-aws-core
+make dev-stack
+```
+
+This starts:
+
+- Core: `http://127.0.0.1:8094`
+- Ops: `http://127.0.0.1:8095`
+- Tags: `http://127.0.0.1:8096`
+- Governance: `http://127.0.0.1:8097`
+
+Press `Ctrl-C` to stop the whole source stack.
+
+For installed/Homebrew usage, use the packaged runtime manager instead:
+
+```bash
+bluearch-core start --daemon
+bluearch-core stop
+```
+
 Useful endpoints:
 
 - `GET /api/v1/core/health`
@@ -64,6 +99,18 @@ Shortcut:
 ```bash
 make test
 ```
+
+## Verifying Release Assets
+
+Tagged releases are published from GitHub Actions after Linux and signed/notarized macOS artifacts are built. Release assets include platform archives, CycloneDX SBOMs, `SHA256SUMS`, and GitHub artifact attestations.
+
+```bash
+sha256sum -c SHA256SUMS
+# macOS: shasum -a 256 -c SHA256SUMS
+gh attestation verify bluearch-core-linux-x86_64.tar.gz --repo bluearchio/bluearch-aws-core
+```
+
+For macOS, run the same checksum and attestation checks against `bluearch-core-macos-arm64.zip`.
 
 ## Security And Privacy Defaults
 

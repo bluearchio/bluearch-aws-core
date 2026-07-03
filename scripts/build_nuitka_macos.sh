@@ -74,7 +74,6 @@ python -m nuitka \
   "${EXTRA_DATA_FLAGS[@]}" \
   --follow-imports \
   --lto=yes \
-  --assume-yes-for-downloads \
   --show-progress \
   "$ENTRY_FILE"
 

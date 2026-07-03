@@ -5,7 +5,7 @@ Parameters:
   TrustedPrincipalMode:
     Type: String
     Description: 'Who can assume this role'
-    Default: 'AnyPrincipal'
+    Default: 'CurrentUser'
     AllowedValues:
       - 'CurrentUser'
       - 'AnyPrincipal'
@@ -59,6 +59,19 @@ Conditions:
   UseSpecificArn: !Equals [!Ref TrustedPrincipalMode, 'SpecificArn']
   HasExternalId: !Not [!Equals [!Ref ExternalId, '']]
   HasDeployingUserArn: !Not [!Equals [!Ref DeployingUserArn, '']]
+
+Rules:
+  CurrentUserRequiresDeployingUserArn:
+    RuleCondition: !Equals [!Ref TrustedPrincipalMode, 'CurrentUser']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DeployingUserArn, '']]
+        AssertDescription: 'DeployingUserArn is required when TrustedPrincipalMode is CurrentUser'
+
+  AnyPrincipalRequiresExternalId:
+    RuleCondition: !Equals [!Ref TrustedPrincipalMode, 'AnyPrincipal']
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ExternalId, '']]
+        AssertDescription: 'ExternalId is required when TrustedPrincipalMode is AnyPrincipal'
 
 Resources:
   BlueArchCLIRole:
@@ -120,7 +133,6 @@ Resources:
             Effect: Allow
             Action:
               - 'sts:GetCallerIdentity'
-              - 'sts:AssumeRole'
             Resource: '*'
 
           - Sid: STSAssumeRoleAccess
@@ -483,6 +495,48 @@ Resources:
               - 'tag:GetTagKeys'
               - 'tag:GetTagValues'
             Resource: '*'
+
+          - Sid: DenyRemediationGuardTagWrites
+            Effect: Deny
+            Action:
+              - 'tag:TagResources'
+              - 'tag:UntagResources'
+              - 'ec2:CreateTags'
+              - 'ec2:DeleteTags'
+              - 's3:PutBucketTagging'
+              - 's3:PutObjectTagging'
+              - 's3:DeleteObjectTagging'
+              - 'lambda:TagResource'
+              - 'lambda:UntagResource'
+              - 'rds:AddTagsToResource'
+              - 'rds:RemoveTagsFromResource'
+              - 'dynamodb:TagResource'
+              - 'dynamodb:UntagResource'
+              - 'ecs:TagResource'
+              - 'ecs:UntagResource'
+              - 'elasticache:AddTagsToResource'
+              - 'elasticache:RemoveTagsFromResource'
+              - 'elasticloadbalancing:AddTags'
+              - 'elasticloadbalancing:RemoveTags'
+              - 'sqs:TagQueue'
+              - 'sqs:UntagQueue'
+              - 'sns:TagResource'
+              - 'sns:UntagResource'
+              - 'logs:TagResource'
+              - 'logs:UntagResource'
+              - 'eks:TagResource'
+              - 'eks:UntagResource'
+              - 'iam:TagRole'
+              - 'iam:UntagRole'
+              - 'iam:TagUser'
+              - 'iam:UntagUser'
+              - 'iam:TagPolicy'
+              - 'iam:UntagPolicy'
+            Resource: '*'
+            Condition:
+              ForAnyValue:StringEquals:
+                'aws:TagKeys':
+                  - ManagedBy
 
           - Sid: ServiceSpecificTagWrites
             Effect: Allow

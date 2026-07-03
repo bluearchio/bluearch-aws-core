@@ -7,13 +7,14 @@ from importlib import resources
 from typing import Any
 
 import boto3
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from ..config import PATHS
 from ..database import initialize_database
+from ..security import require_service_token
 from .infrastructure import status as infrastructure_status
 
-router = APIRouter(prefix="/api/v1/setup", tags=["setup"])
+router = APIRouter(prefix="/api/v1/setup", tags=["setup"], dependencies=[Depends(require_service_token)])
 
 
 @router.get("/validate")

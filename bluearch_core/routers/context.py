@@ -6,13 +6,14 @@ from datetime import datetime, timezone
 from typing import Any
 
 import boto3
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..database import AccountContext, AssumeRoleConfiguration, get_session
+from ..security import require_service_token
 
-system_router = APIRouter(prefix="/api/v1/system", tags=["context"])
-legacy_router = APIRouter(prefix="/api/v1", tags=["context"])
+system_router = APIRouter(prefix="/api/v1/system", tags=["context"], dependencies=[Depends(require_service_token)])
+legacy_router = APIRouter(prefix="/api/v1", tags=["context"], dependencies=[Depends(require_service_token)])
 
 
 class AddContextRequest(BaseModel):

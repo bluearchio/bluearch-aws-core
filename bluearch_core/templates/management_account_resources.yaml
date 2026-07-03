@@ -126,11 +126,10 @@ Resources:
           - Sid: AllowAssumeFromOrganization
             Effect: Allow
             Principal:
-              AWS: '*'
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
             Action: 'sts:AssumeRole'
             Condition:
               StringEquals:
-                'aws:PrincipalOrgID': !Ref OrganizationId
                 'sts:ExternalId': !Ref ExternalId
       ManagedPolicyArns:
         - !Ref TagManagerReadPolicy

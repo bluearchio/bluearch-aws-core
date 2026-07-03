@@ -15,7 +15,7 @@ from ..infrastructure_deployer import deploy_cross_account, remove_cross_account
 from ..jobs import submit_job
 from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/accounts", tags=["accounts"])
+router = APIRouter(prefix="/api/v1/accounts", tags=["accounts"], dependencies=[Depends(require_service_token)])
 
 STACKSET_NAMES = (
     "BlueArchCLI-CrossAccount-Infrastructure",

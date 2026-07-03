@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from sqlalchemy import func
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..database import Resource, get_session
+from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/resources", tags=["resources"])
+router = APIRouter(prefix="/api/v1/resources", tags=["resources"], dependencies=[Depends(require_service_token)])
 
 
 @router.get("")

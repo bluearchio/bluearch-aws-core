@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from ..database import NotificationEvent, get_session
 from ..notifications import refresh_detectors
 from ..schemas import NotificationEventResponse
+from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"])
+router = APIRouter(prefix="/api/v1/notifications", tags=["notifications"], dependencies=[Depends(require_service_token)])
 
 
 @router.get("", response_model=list[NotificationEventResponse])
@@ -33,4 +34,3 @@ def list_notifications(limit: int = Query(20, ge=1, le=100), refresh: bool = Fal
             )
             for row in rows
         ]
-

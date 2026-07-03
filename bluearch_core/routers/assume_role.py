@@ -15,13 +15,13 @@ from ..infrastructure_deployer import deploy_assume_role, disable_assume_role
 from ..jobs import submit_job
 from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/assume-role", tags=["assume-role"])
+router = APIRouter(prefix="/api/v1/assume-role", tags=["assume-role"], dependencies=[Depends(require_service_token)])
 
 STACK_NAMES = ("BlueArchCLI-Role", "TagManagerCLI-Role")
 
 
 class AssumeRoleDeployRequest(BaseModel):
-    trust_mode: str = Field(default="AnyPrincipal")
+    trust_mode: str = Field(default="CurrentUser")
     specific_arn: str | None = None
     external_id: str | None = None
     role_name: str = Field(default="BlueArchCLIRole")
@@ -210,7 +210,6 @@ def _config_dict(row: AssumeRoleConfiguration) -> dict[str, Any]:
         "account_id": row.account_id,
         "role_arn": row.role_arn,
         "role_name": row.role_name,
-        "external_id": row.external_id,
         "external_id_configured": bool(row.external_id),
         "is_active": bool(row.is_active),
         "enabled": bool(row.enabled),

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import secrets
 import time
 import uuid
 from datetime import datetime, timezone
@@ -67,19 +67,23 @@ def deploy_cross_account(
             f"({management_account_id}) and is not a delegated StackSets admin."
         )
 
-    external_id = _generate_external_id(organization_id, management_account_id)
     call_as = "DELEGATED_ADMIN" if delegated else "SELF"
     deploy_regions = regions or [_session_region() or "us-east-1"]
+    stackset_name, stackset = _find_stackset(cf)
+    stackset_exists = bool(stackset)
+    external_id = _stored_external_id(CROSS_ACCOUNT_ROLE_NAME) if stackset_exists else None
+    if force_recreate or not external_id:
+        external_id = _generate_external_id()
 
     if force_recreate:
         job.update_progress(12, "Removing existing cross-account infrastructure")
         _delete_stackset_and_instances(cf, org, call_as, job)
+        stackset_exists = False
+        stackset_name = STACKSET_NAME
 
     job.update_progress(20, "Creating or updating management account resources")
     _create_or_update_management_stack(cf, external_id, organization_id, job)
 
-    stackset_name, stackset = _find_stackset(cf)
-    stackset_exists = bool(stackset)
     parameters = [
         {"ParameterKey": "ExternalId", "ParameterValue": external_id},
         {"ParameterKey": "OrganizationId", "ParameterValue": organization_id},
@@ -213,7 +217,7 @@ def remove_cross_account(job: CoreJob) -> dict[str, Any]:
 def deploy_assume_role(
     job: CoreJob,
     *,
-    trust_mode: str = "AnyPrincipal",
+    trust_mode: str = "CurrentUser",
     specific_arn: str | None = None,
     external_id: str | None = None,
     role_name: str = SINGLE_ACCOUNT_ROLE_NAME,
@@ -227,6 +231,8 @@ def deploy_assume_role(
     identity = sts.get_caller_identity()
     account_id = identity["Account"]
     deploying_user_arn = identity["Arn"] if trust_mode == "CurrentUser" else ""
+    if trust_mode == "AnyPrincipal" and not external_id:
+        external_id = _generate_external_id()
 
     job.update_progress(15, "Checking assume-role stack")
     stack_name, stack = _find_stack(cf, ASSUME_ROLE_STACK_NAMES)
@@ -395,7 +401,7 @@ def update_management_stack(job: CoreJob) -> dict[str, Any]:
     cf = boto3.client("cloudformation")
     org = boto3.client("organizations")
     org_info = org.describe_organization()["Organization"]
-    external_id = _generate_external_id(org_info["Id"], org_info["MasterAccountId"])
+    external_id = _stored_external_id("TagManagerRole") or _stored_external_id(CROSS_ACCOUNT_ROLE_NAME) or _generate_external_id()
     _create_or_update_management_stack(cf, external_id, org_info["Id"], job)
     sync_event_tracking_records()
     return {"success": True, "component": "management-resources"}
@@ -889,9 +895,24 @@ def _organization_root(org_client) -> str:
     return roots[0]["Id"]
 
 
-def _generate_external_id(organization_id: str, management_account_id: str) -> str:
-    unique = f"{organization_id}-{management_account_id}-BlueArchCLI"
-    return hashlib.sha256(unique.encode("utf-8")).hexdigest()[:32]
+def _generate_external_id() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def _stored_external_id(role_name: str) -> str | None:
+    with get_session() as session:
+        row = (
+            session.query(AssumeRoleConfiguration)
+            .filter(
+                AssumeRoleConfiguration.role_name == role_name,
+                AssumeRoleConfiguration.external_id.isnot(None),
+            )
+            .order_by(AssumeRoleConfiguration.updated_at.desc())
+            .first()
+        )
+        if row and row.external_id:
+            return row.external_id
+    return None
 
 
 def _account_name(org_client, account_id: str) -> str:

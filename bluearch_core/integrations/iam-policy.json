@@ -103,7 +103,6 @@
         "iam:DeleteRolePolicy",
         "iam:AttachRolePolicy",
         "iam:DetachRolePolicy",
-        "iam:PassRole",
         "iam:TagRole",
         "iam:UntagRole",
         "iam:CreatePolicy",
@@ -113,10 +112,11 @@
         "iam:SetDefaultPolicyVersion"
       ],
       "Resource": [
-        "arn:aws:iam::*:role/BlueArch*",
-        "arn:aws:iam::*:role/TagManager*",
-        "arn:aws:iam::*:policy/BlueArch*",
-        "arn:aws:iam::*:policy/TagManager*"
+        "arn:aws:iam::*:role/BlueArchRole",
+        "arn:aws:iam::*:role/BlueArchCLIRole",
+        "arn:aws:iam::*:role/TagManagerRole",
+        "arn:aws:iam::*:policy/BlueArchCLI-*",
+        "arn:aws:iam::*:policy/TagManagerCLI-*"
       ]
     },
     {

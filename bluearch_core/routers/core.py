@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, Query
 
 from .. import API_VERSION, MIN_SUPPORTED_PRODUCT_API_VERSION, __version__
 from ..config import DEFAULT_HOST, DEFAULT_PORT, PATHS
 from ..database import initialize_database
 from ..schemas import DatabaseStatusResponse, DependencyStatusResponse, HealthResponse, MigrateResponse, MigrationImportResponse
 from ..migrations import migrate_database
+from ..security import require_service_token
 
 router = APIRouter(prefix="/api/v1/core", tags=["core"])
 COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
@@ -27,9 +28,9 @@ def health() -> HealthResponse:
         api_version=API_VERSION,
         host=DEFAULT_HOST,
         port=DEFAULT_PORT,
-        db_path=str(PATHS.db_path),
+        db_path="",
         db_ready=PATHS.db_path.exists(),
-        auth_configured=False,
+        auth_configured=PATHS.service_token_path.exists(),
     )
 
 
@@ -88,7 +89,7 @@ def _is_development_version(version: str) -> bool:
     return value.upper() in {"LOCAL", "DEVELOPMENT"} or bool(COMMIT_SHA_RE.fullmatch(value))
 
 
-@router.get("/db/status", response_model=DatabaseStatusResponse)
+@router.get("/db/status", response_model=DatabaseStatusResponse, dependencies=[Depends(require_service_token)])
 def db_status() -> DatabaseStatusResponse:
     initialize_database()
     tables = []
@@ -103,7 +104,7 @@ def db_status() -> DatabaseStatusResponse:
     return DatabaseStatusResponse(db_path=str(PATHS.db_path), exists=PATHS.db_path.exists(), table_count=len(tables), tables=tables)
 
 
-@router.post("/db/migrate", response_model=MigrateResponse)
+@router.post("/db/migrate", response_model=MigrateResponse, dependencies=[Depends(require_service_token)])
 def db_migrate(import_legacy: bool = True) -> MigrateResponse:
     imports = [
         MigrationImportResponse(**result.__dict__)

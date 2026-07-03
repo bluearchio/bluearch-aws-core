@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from threading import Lock
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 
 from ..collectors import run_inventory_scan
 from ..database import ScanJob, get_session
 from ..schemas import ScanJobRequest, ScanJobResponse
+from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/scans", tags=["scans"])
+router = APIRouter(prefix="/api/v1/scans", tags=["scans"], dependencies=[Depends(require_service_token)])
 _cancel_requested: set[str] = set()
 _running_jobs: set[str] = set()
 _lock = Lock()

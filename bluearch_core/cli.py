@@ -44,6 +44,8 @@ DEFAULT_WEB_APP_VERSION_TIMEOUT_SECONDS = 60.0
 WEB_APP_VERSION_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_VERSION_TIMEOUT_SECONDS"
 DEFAULT_WEB_APP_START_TIMEOUT_SECONDS = 120.0
 WEB_APP_START_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_START_TIMEOUT_SECONDS"
+DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS = 20.0
+WEB_APP_STOP_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_STOP_TIMEOUT_SECONDS"
 
 
 @app.callback(invoke_without_command=True)
@@ -81,7 +83,13 @@ def start(
     PATHS.ensure()
     configure_tls_ca_bundle()
     _prepare_local_development_aliases()
-    _stop_known_core_servers(port, host)
+    try:
+        _stop_known_core_servers(port, host)
+    except PermissionError as exc:
+        console.print("[red]bluearch-core could not update its local runtime files.[/red]")
+        console.print(f"[dim]{exc}[/dim]")
+        console.print("[cyan]Fix permissions and retry:[/cyan] chown -R $(whoami) ~/.bluearch-core")
+        raise typer.Exit(1) from exc
     if not _is_port_available(host, port):
         if _is_core_api_running(host, port):
             console.print(f"[yellow]bluearch-core is already responding on http://{host}:{port}.[/yellow]")
@@ -623,7 +631,17 @@ def _stop_web_apps(selection: str) -> int:
             continue
 
         console.print(f"[cyan]Stopping {spec.label} web dashboard...[/cyan]")
-        result = subprocess.run([executable, "web", "stop"], check=False)
+        try:
+            result = subprocess.run(
+                [executable, "web", "stop"],
+                check=False,
+                timeout=_web_app_stop_timeout_seconds(),
+            )
+        except subprocess.TimeoutExpired:
+            failures += 1
+            console.print(f"[red]{spec.label} web dashboard stop timed out.[/red]")
+            console.print(f"[dim]Executable: {executable}[/dim]")
+            continue
         if result.returncode != 0:
             failures += 1
             console.print(f"[red]{spec.label} web dashboard stop failed with exit code {result.returncode}.[/red]")
@@ -757,6 +775,16 @@ def _web_app_start_timeout_seconds() -> float:
         return DEFAULT_WEB_APP_START_TIMEOUT_SECONDS
 
 
+def _web_app_stop_timeout_seconds() -> float:
+    raw = os.environ.get(WEB_APP_STOP_TIMEOUT_ENV)
+    if not raw:
+        return DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS
+    try:
+        return max(float(raw), DAEMON_READY_POLL_INTERVAL_SECONDS)
+    except ValueError:
+        return DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS
+
+
 def _core_uses_development_channel() -> bool:
     command_name = Path(sys.argv[0]).name
     if command_name == "bluearch-core-local":
@@ -844,7 +872,7 @@ def setup_multi_account(
 
 @setup_app.command("assume-role")
 def setup_assume_role(
-    trust_mode: str = typer.Option("AnyPrincipal", "--trust-mode", help="AnyPrincipal, CurrentUser, or SpecificArn."),
+    trust_mode: str = typer.Option("CurrentUser", "--trust-mode", help="CurrentUser, SpecificArn, or AnyPrincipal."),
     specific_arn: str | None = typer.Option(None, "--specific-arn", help="IAM ARN used when trust-mode is SpecificArn."),
     external_id: str | None = typer.Option(None, "--external-id", help="Optional STS external ID."),
     role_name: str = typer.Option("BlueArchCLIRole", "--role-name", help="Role name created by the bundled template."),

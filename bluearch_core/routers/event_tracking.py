@@ -13,7 +13,7 @@ from ..infrastructure_deployer import sync_event_tracking_records
 from ..jobs import submit_job
 from ..security import require_service_token
 
-router = APIRouter(prefix="/api/v1/event-tracking", tags=["event-tracking"])
+router = APIRouter(prefix="/api/v1/event-tracking", tags=["event-tracking"], dependencies=[Depends(require_service_token)])
 
 
 class EventTrackingDeployRequest(BaseModel):

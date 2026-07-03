@@ -20,16 +20,16 @@ class BlueArchCoreClient:
         self.timeout = timeout
 
     def health(self) -> Dict[str, Any]:
-        return self._request("GET", "/api/v1/core/health")
+        return self._request("GET", "/api/v1/core/health", service_token=False)
 
     def dependency_status(self, app: str) -> Dict[str, Any]:
-        return self._request("GET", "/api/v1/core/dependency/status", params={"app": app})
+        return self._request("GET", "/api/v1/core/dependency/status", service_token=False, params={"app": app})
 
     def list_resources(self, **params) -> Dict[str, Any]:
-        return self._request("GET", "/api/v1/resources", params=params)
+        return self._request("GET", "/api/v1/resources", service_token=True, params=params)
 
     def list_notifications(self, limit: int = 20, refresh: bool = False) -> list[Dict[str, Any]]:
-        return self._request("GET", "/api/v1/notifications", params={"limit": limit, "refresh": refresh})
+        return self._request("GET", "/api/v1/notifications", service_token=True, params={"limit": limit, "refresh": refresh})
 
     def import_governance_catalog(
         self,

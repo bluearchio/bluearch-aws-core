@@ -1,7 +1,10 @@
 import os
 import sys
 import json
+import importlib.util
+import urllib.error
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -45,7 +48,11 @@ def test_health_and_db_status(tmp_path, monkeypatch):
     assert body["service"] == "bluearch-core"
     assert body["db_ready"] is True
 
-    status = client.get("/api/v1/core/db/status")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    status = client.get("/api/v1/core/db/status", headers={"Authorization": f"Bearer {token}"})
     assert status.status_code == 200
     assert "resources" in status.json()["tables"]
 
@@ -58,7 +65,11 @@ def test_core_creates_shared_and_product_tables(tmp_path, monkeypatch):
     from bluearch_core.app import create_app
 
     client = TestClient(create_app())
-    response = client.get("/api/v1/core/db/status")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    response = client.get("/api/v1/core/db/status", headers={"Authorization": f"Bearer {token}"})
     assert response.status_code == 200
     tables = set(response.json()["tables"])
     assert {
@@ -215,6 +226,12 @@ def test_local_startup_timeouts_use_env_overrides(monkeypatch):
     monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "invalid")
     assert cli._web_app_start_timeout_seconds() == cli.DEFAULT_WEB_APP_START_TIMEOUT_SECONDS
 
+    monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "9.5")
+    assert cli._web_app_stop_timeout_seconds() == 9.5
+
+    monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "invalid")
+    assert cli._web_app_stop_timeout_seconds() == cli.DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS
+
 
 def test_accounts_status_uses_default_stackset_region(tmp_path, monkeypatch):
     _clear_core_modules()
@@ -250,7 +267,12 @@ def test_accounts_status_uses_default_stackset_region(tmp_path, monkeypatch):
     monkeypatch.setattr(accounts.boto3.session, "Session", RegionlessSession)
 
     client = TestClient(create_app())
-    response = client.get("/api/v1/accounts/status")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get("/api/v1/accounts/status", headers=headers)
 
     assert response.status_code == 200
     assert response.json() == {"exists": False, "instance_count": 0, "instances": []}
@@ -279,7 +301,12 @@ def test_accounts_status_degrades_when_aws_credentials_are_unavailable(tmp_path,
     monkeypatch.setattr(accounts.boto3, "client", fake_client)
 
     client = TestClient(create_app())
-    response = client.get("/api/v1/accounts/status")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get("/api/v1/accounts/status", headers=headers)
 
     assert response.status_code == 200
     body = response.json()
@@ -313,10 +340,11 @@ def test_setup_validate_reports_aws_identity_and_service_token(tmp_path, monkeyp
     from bluearch_core.config import PATHS
     from bluearch_core.security import ensure_service_token
 
-    ensure_service_token(PATHS.service_token_path)
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
     client = TestClient(create_app())
 
-    response = client.get("/api/v1/setup/validate")
+    response = client.get("/api/v1/setup/validate", headers=headers)
     assert response.status_code == 200
     body = response.json()
     assert body["ok"] is True
@@ -358,16 +386,21 @@ def test_jobs_and_notifications_feed_return_core_records(tmp_path, monkeypatch):
         session.add(notification)
 
     client = TestClient(create_app())
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
 
-    jobs = client.get("/api/v1/jobs?job_type=scan")
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    jobs = client.get("/api/v1/jobs?job_type=scan", headers=headers)
     assert jobs.status_code == 200
     assert jobs.json()[0]["id"] == "job-1"
 
-    job_detail = client.get("/api/v1/jobs/job-1")
+    job_detail = client.get("/api/v1/jobs/job-1", headers=headers)
     assert job_detail.status_code == 200
     assert job_detail.json()["source"] == "governance-hub"
 
-    notifications = client.get("/api/v1/notifications")
+    notifications = client.get("/api/v1/notifications", headers=headers)
     assert notifications.status_code == 200
     assert notifications.json()[0]["payload"]["setup_url"] == "/setup/multi-account"
 
@@ -394,8 +427,12 @@ def test_scan_jobs_normalizes_legacy_string_errors(tmp_path, monkeypatch):
         )
 
     client = TestClient(create_app())
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
 
-    response = client.get("/api/v1/scans/jobs")
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get("/api/v1/scans/jobs", headers=headers)
 
     assert response.status_code == 200
     body = response.json()
@@ -503,6 +540,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
     from bluearch_core import cli
 
     commands = []
+    monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "4")
     monkeypatch.setenv(cli.WEB_APP_VERSION_TIMEOUT_ENV, "20")
     monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "30")
 
@@ -632,6 +670,7 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     from bluearch_core import cli
 
     commands = []
+    monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "4")
 
     def fake_resolve(spec):
         return f"/bin/{spec.key}"
@@ -639,8 +678,9 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     class Result:
         returncode = 0
 
-    def fake_run(cmd, check=False):
+    def fake_run(cmd, check=False, timeout=None):
         commands.append(cmd)
+        assert timeout == 4
         return Result()
 
     monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
@@ -649,6 +689,41 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     failures = cli._stop_web_apps(selection="all")
 
     assert failures == 0
+    assert commands == [
+        ["/bin/bluearch", "web", "stop"],
+        ["/bin/tag-manager", "web", "stop"],
+        ["/bin/governance-hub", "web", "stop"],
+    ]
+
+
+def test_core_stop_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "3")
+    commands = []
+
+    def fake_resolve(spec):
+        return f"/bin/{spec.key}"
+
+    class Result:
+        returncode = 0
+
+    def fake_run(cmd, check=False, timeout=None):
+        commands.append(cmd)
+        if cmd[0] == "/bin/tag-manager":
+            raise cli.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        return Result()
+
+    monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    failures = cli._stop_web_apps(selection="all")
+
+    assert failures == 1
     assert commands == [
         ["/bin/bluearch", "web", "stop"],
         ["/bin/tag-manager", "web", "stop"],
@@ -743,6 +818,27 @@ def test_storage_requires_service_token(tmp_path, monkeypatch):
     )
     assert response.status_code == 200
     assert response.json()["payload"]["title"] == "Test"
+
+
+def test_sensitive_runtime_reads_require_service_token(tmp_path, monkeypatch):
+    client, headers = _core_test_client(tmp_path, monkeypatch)
+
+    assert client.get("/api/v1/core/health").status_code == 200
+    assert client.get("/api/v1/core/version").status_code == 200
+    for path in [
+        "/api/v1/core/db/status",
+        "/api/v1/resources/summary",
+        "/api/v1/jobs",
+        "/api/v1/notifications",
+        "/api/v1/setup/validate",
+        "/api/v1/accounts/status",
+        "/api/v1/assume-role/status",
+        "/api/v1/event-tracking/status",
+        "/api/v1/infrastructure/status",
+        "/api/v1/system/context",
+    ]:
+        assert client.get(path).status_code == 401, path
+        assert client.get(path, headers=headers).status_code != 401, path
 
 
 def test_typed_bluearch_recommendation_storage(tmp_path, monkeypatch):
@@ -922,7 +1018,12 @@ def test_cloudformation_template_warning_detector(tmp_path, monkeypatch):
 
     monkeypatch.setattr("boto3.client", fake_client)
     client = TestClient(create_app())
-    response = client.get("/api/v1/notifications?refresh=true")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    response = client.get("/api/v1/notifications?refresh=true", headers=headers)
     assert response.status_code == 200
     body = response.json()
     assert len(body) == 1
@@ -1152,22 +1253,27 @@ def test_resource_endpoints_support_product_shapes(tmp_path, monkeypatch):
         )
 
     client = TestClient(create_app())
-    listing = client.get("/api/v1/resources?service_name=s3&page=1&page_size=10")
+    from bluearch_core.config import PATHS
+    from bluearch_core.security import ensure_service_token
+
+    token = ensure_service_token(PATHS.service_token_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    listing = client.get("/api/v1/resources?service_name=s3&page=1&page_size=10", headers=headers)
     assert listing.status_code == 200
     body = listing.json()
     assert body["page"] == 1
     assert body["page_size"] == 10
     assert body["items"][0]["metadata_json"]["encrypted"] is True
 
-    summary = client.get("/api/v1/resources/summary")
+    summary = client.get("/api/v1/resources/summary", headers=headers)
     assert summary.status_code == 200
     assert summary.json()["by_service"][0] == {"service_name": "s3", "count": 1}
 
-    stats = client.get("/api/v1/resources/stats")
+    stats = client.get("/api/v1/resources/stats", headers=headers)
     assert stats.status_code == 200
     assert stats.json()["by_service"] == {"s3": 1}
 
-    by_arn = client.get("/api/v1/resources/by-arn?arn=arn%3Aaws%3As3%3A%3A%3Acore-shape-test")
+    by_arn = client.get("/api/v1/resources/by-arn?arn=arn%3Aaws%3As3%3A%3A%3Acore-shape-test", headers=headers)
     assert by_arn.status_code == 200
     assert by_arn.json()["resource_id"] == "core-shape-test"
 
@@ -1304,7 +1410,7 @@ def test_runtime_mutations_require_service_token(tmp_path, monkeypatch):
     assert response.status_code == 200
     job_id = response.json()["job_id"]
 
-    job_response = client.get(f"/api/v1/jobs/{job_id}")
+    job_response = client.get(f"/api/v1/jobs/{job_id}", headers={"Authorization": f"Bearer {token}"})
     assert job_response.status_code == 200
     body = job_response.json()
     assert body["job_type"] == "multi_account_deploy"
@@ -1312,7 +1418,7 @@ def test_runtime_mutations_require_service_token(tmp_path, monkeypatch):
     assert body["result"]["accounts"] == ["123456789012"]
     assert body["result"]["organizational_units"] == ["ou-abcd-12345678"]
 
-    listing = client.get("/api/v1/jobs?job_type=multi_account_deploy")
+    listing = client.get("/api/v1/jobs?job_type=multi_account_deploy", headers={"Authorization": f"Bearer {token}"})
     assert listing.status_code == 200
     assert listing.json()[0]["id"] == job_id
 
@@ -1323,7 +1429,7 @@ def test_runtime_mutations_require_service_token(tmp_path, monkeypatch):
     )
     assert cur_response.status_code == 200
     cur_job_id = cur_response.json()["job_id"]
-    cur_job_response = client.get(f"/api/v1/jobs/{cur_job_id}")
+    cur_job_response = client.get(f"/api/v1/jobs/{cur_job_id}", headers={"Authorization": f"Bearer {token}"})
     assert cur_job_response.status_code == 200
     cur_body = cur_job_response.json()
     assert cur_body["job_type"] == "cur_deploy"
@@ -1428,3 +1534,69 @@ def test_event_sync_poll_updates_resource_tags(tmp_path, monkeypatch):
         queue = session.query(EventSyncConfiguration).one()
         assert queue.messages_processed == 1
         assert queue.error_message is None
+
+
+def _load_dev_stack_module():
+    module_path = Path(__file__).resolve().parents[1] / "scripts" / "dev_stack.py"
+    spec = importlib.util.spec_from_file_location("bluearch_core_dev_stack_test", module_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeHealthResponse:
+    def __init__(self, status: int, payload: bytes = b"{}"):
+        self.status = status
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, _limit: int = -1) -> bytes:
+        return self._payload
+
+
+def test_dev_stack_health_rejects_non_success_http(monkeypatch):
+    dev_stack = _load_dev_stack_module()
+
+    def fake_urlopen(url, timeout=0.5):
+        raise urllib.error.HTTPError(url, 404, "not found", hdrs=None, fp=None)
+
+    monkeypatch.setattr(dev_stack.urllib.request, "urlopen", fake_urlopen)
+    ok, detail = dev_stack.health_result("http://127.0.0.1:8094/api/v1/core/health", "bluearch-core")
+
+    assert ok is False
+    assert detail == "HTTP 404"
+
+
+def test_dev_stack_health_requires_expected_core_identity(monkeypatch):
+    dev_stack = _load_dev_stack_module()
+
+    monkeypatch.setattr(
+        dev_stack.urllib.request,
+        "urlopen",
+        lambda url, timeout=0.5: _FakeHealthResponse(200, b'{"service":"not-bluearch-core"}'),
+    )
+    ok, detail = dev_stack.health_result("http://127.0.0.1:8094/api/v1/core/health", "bluearch-core")
+
+    assert ok is False
+    assert "unexpected health service" in detail
+
+
+def test_dev_stack_health_accepts_expected_core_identity(monkeypatch):
+    dev_stack = _load_dev_stack_module()
+
+    monkeypatch.setattr(
+        dev_stack.urllib.request,
+        "urlopen",
+        lambda url, timeout=0.5: _FakeHealthResponse(200, b'{"service":"bluearch-core"}'),
+    )
+    ok, detail = dev_stack.health_result("http://127.0.0.1:8094/api/v1/core/health", "bluearch-core")
+
+    assert ok is True
+    assert detail == "HTTP 200"
