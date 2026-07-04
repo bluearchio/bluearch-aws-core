@@ -68,6 +68,12 @@ python -m nuitka \
   --no-deployment-flag=self-execution \
   --include-package="$PACKAGE_NAME" \
   --include-package-data="$PACKAGE_NAME" \
+  --include-package=requests \
+  --include-package=certifi \
+  --include-package-data=certifi \
+  --include-package=charset_normalizer \
+  --include-package=idna \
+  --include-package=urllib3 \
   --include-package=shellingham \
   --include-package-data=rich \
   --include-package-data=pydantic \
