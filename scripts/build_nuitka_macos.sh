@@ -64,6 +64,7 @@ python -m nuitka \
   --output-dir=dist \
   --onefile-tempdir-spec="$ONEFILE_TEMPDIR" \
   --onefile-no-compression \
+  --disable-cache=ccache \
   --no-deployment-flag=self-execution \
   --include-package="$PACKAGE_NAME" \
   --include-package-data="$PACKAGE_NAME" \
