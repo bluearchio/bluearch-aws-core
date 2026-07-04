@@ -594,13 +594,14 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
         assert text is True
         assert timeout == 30
         assert env["BLUEARCH_CORE_MANAGED_WEB_START"] == "1"
+        assert env["BLUEARCH_CORE_URL"] == "http://127.0.0.1:19194"
         return Result()
 
     monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
     monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
 
-    results = cli._start_web_apps(selection="all", host="127.0.0.1")
+    results = cli._start_web_apps(selection="all", host="127.0.0.1", core_url="http://127.0.0.1:19194")
 
     expected_commands = [
         [

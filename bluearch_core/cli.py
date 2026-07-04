@@ -95,7 +95,7 @@ def start(
             console.print(f"[yellow]bluearch-core is already responding on http://{host}:{port}.[/yellow]")
             console.print("[dim]No restart was performed because the listener PID could not be resolved.[/dim]")
             if daemon:
-                results = _start_web_apps(selection=web_apps, host=web_host)
+                results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
                 _print_web_app_summary(results)
             return
         console.print(f"[red]Port {port} is already in use by a non-bluearch-core process.[/red]")
@@ -111,7 +111,7 @@ def start(
         PATHS.pid_path.write_text(str(process.pid), encoding="utf-8")
         _wait_for_daemon(process, host, port, log_path)
         console.print(f"[green]bluearch-core:[/green] http://{host}:{port} (pid {process.pid})")
-        results = _start_web_apps(selection=web_apps, host=web_host)
+        results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
         _print_web_app_summary(results)
         return
     uvicorn.run("bluearch_core.app:app", host=host, port=port, proxy_headers=True)
@@ -456,15 +456,16 @@ SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b")
 COMMIT_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
 
 
-def _start_web_apps(selection: str, host: str) -> list[WebAppStartResult]:
+def _start_web_apps(selection: str, host: str, core_url: str | None = None) -> list[WebAppStartResult]:
     selected = _selected_web_apps(selection)
     if not selected:
         return []
+    core_url = core_url or _core_url_for_web_apps(DEFAULT_HOST, DEFAULT_PORT)
 
     results: list[WebAppStartResult | None] = [None] * len(selected)
     with ThreadPoolExecutor(max_workers=len(selected)) as executor:
         future_to_index = {
-            executor.submit(_start_single_web_app, spec, host): index
+            executor.submit(_start_single_web_app, spec, host, core_url): index
             for index, spec in enumerate(selected)
         }
         for future in as_completed(future_to_index):
@@ -483,7 +484,7 @@ def _start_web_apps(selection: str, host: str) -> list[WebAppStartResult]:
     return [result for result in results if result is not None]
 
 
-def _start_single_web_app(spec: WebAppSpec, host: str) -> WebAppStartResult:
+def _start_single_web_app(spec: WebAppSpec, host: str, core_url: str) -> WebAppStartResult:
     url = f"http://{host}:{spec.port}"
     executable = _resolve_web_app_executable(spec)
     if executable is None:
@@ -513,6 +514,7 @@ def _start_single_web_app(spec: WebAppSpec, host: str) -> WebAppStartResult:
 
     env = os.environ.copy()
     env["BLUEARCH_CORE_MANAGED_WEB_START"] = "1"
+    env["BLUEARCH_CORE_URL"] = core_url
     try:
         result = subprocess.run(
             cmd,
@@ -582,6 +584,10 @@ def _wait_for_web_app_ready(host: str, port: int) -> tuple[bool, str]:
 
 def _test_host(host: str) -> str:
     return "127.0.0.1" if host == "0.0.0.0" else host
+
+
+def _core_url_for_web_apps(host: str, port: int) -> str:
+    return f"http://{_test_host(host)}:{port}"
 
 
 def _print_web_app_summary(results: list[WebAppStartResult]) -> None:
