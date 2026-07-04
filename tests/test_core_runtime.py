@@ -57,6 +57,22 @@ def test_health_and_db_status(tmp_path, monkeypatch):
     assert "resources" in status.json()["tables"]
 
 
+def test_health_reports_request_host_and_port(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core.app import create_app
+
+    client = TestClient(create_app(), base_url="http://127.0.0.1:19094")
+    response = client.get("/api/v1/core/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["host"] == "127.0.0.1"
+    assert body["port"] == 19094
+
+
 def test_core_creates_shared_and_product_tables(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
@@ -518,6 +534,20 @@ def test_core_start_cleanup_stops_health_checked_listener(tmp_path, monkeypatch)
     cli._stop_known_core_servers(8094)
 
     assert stopped == [777]
+
+
+def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(
+        cli,
+        "_process_cmdline",
+        lambda pid: "/tmp/.bluearch-core/bin/bluearch-core.bin run-server --host 127.0.0.1 --port 19094",
+    )
+
+    assert cli._is_bluearch_core_process(54310) is True
 
 
 def test_core_start_web_app_selection_accepts_aliases(tmp_path, monkeypatch):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 
 from .. import API_VERSION, MIN_SUPPORTED_PRODUCT_API_VERSION, __version__
 from ..config import DEFAULT_HOST, DEFAULT_PORT, PATHS
@@ -19,15 +19,15 @@ COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.IGNORECASE)
 
 
 @router.get("/health", response_model=HealthResponse)
-def health() -> HealthResponse:
+def health(request: Request) -> HealthResponse:
     initialize_database()
     return HealthResponse(
         service="bluearch-core",
         status="ok",
         version=__version__,
         api_version=API_VERSION,
-        host=DEFAULT_HOST,
-        port=DEFAULT_PORT,
+        host=request.url.hostname or DEFAULT_HOST,
+        port=request.url.port or DEFAULT_PORT,
         db_path="",
         db_ready=PATHS.db_path.exists(),
         auth_configured=PATHS.service_token_path.exists(),

@@ -259,6 +259,8 @@ def _is_bluearch_core_process(pid: int) -> bool:
         for marker in (
             "bluearch_core.app:app",
             "bluearch_core.cli",
+            "bluearch-core run-server",
+            "bluearch-core.bin run-server",
             "bluearch-core start",
         )
     )
