@@ -21,6 +21,14 @@ brew install bluearchio/tap/bluearch-aws-core
 bluearch-core start --daemon
 ```
 
+Linux:
+
+```bash
+curl -fsSL https://dist.bluearch.io/install/bluearch-aws-core.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+bluearch-core start --daemon
+```
+
 From source:
 
 ```bash

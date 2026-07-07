@@ -48,6 +48,7 @@ jobs:
         run: |
           mkdir -p artifacts
           tar -C dist -czf "artifacts/$BINARY_NAME-linux-x86_64.tar.gz" "$BINARY_NAME"
+          install -m 0755 scripts/install-linux.sh artifacts/install-linux.sh
       - name: Generate Linux SBOM
         uses: anchore/sbom-action@v0.24.0
         with:
