@@ -36,6 +36,7 @@ classifiers = [
 ]
 
 [project.scripts]
+bluearch-aws-core = "bluearch_core.cli:app"
 bluearch-core = "bluearch_core.cli:app"
 
 [tool.setuptools.packages.find]

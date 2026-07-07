@@ -4,6 +4,7 @@ set -euo pipefail
 APP_NAME="BlueArch AWS Core"
 REPO="bluearchio/bluearch-aws-core"
 BINARY_NAME="bluearch-core"
+ALIAS_NAME="bluearch-aws-core"
 ASSET_NAME="bluearch-core-linux-x86_64.tar.gz"
 VERSION="${BLUEARCH_CORE_VERSION:-${BLUEARCH_VERSION:-latest}}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
@@ -91,7 +92,9 @@ install_release() {
 
   mkdir -p "$INSTALL_DIR"
   install -m 0755 "$extracted_binary" "${INSTALL_DIR}/${binary_name}"
+  ln -sfn "$binary_name" "${INSTALL_DIR}/${ALIAS_NAME}"
   log "Installed ${binary_name} to ${INSTALL_DIR}/${binary_name}"
+  log "Installed ${ALIAS_NAME} alias to ${INSTALL_DIR}/${ALIAS_NAME}"
 }
 
 case "$(uname -s)" in
@@ -118,4 +121,4 @@ if ! command -v "$BINARY_NAME" >/dev/null 2>&1; then
   esac
 fi
 
-log "Start core with: ${BINARY_NAME} start --daemon"
+log "Start core with: ${ALIAS_NAME} start --daemon"

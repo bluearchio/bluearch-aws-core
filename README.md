@@ -18,7 +18,7 @@ This repo is not a hosted auth service, analytics collector, commercial license 
 ```bash
 brew tap bluearchio/tap
 brew install bluearchio/tap/bluearch-aws-core
-bluearch-core start --daemon
+bluearch-aws-core start --daemon
 ```
 
 Linux:
@@ -26,8 +26,10 @@ Linux:
 ```bash
 curl -fsSL https://dist.bluearch.io/install/bluearch-aws-core.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
-bluearch-core start --daemon
+bluearch-aws-core start --daemon
 ```
+
+`bluearch-core` is also installed as a shorter compatibility command.
 
 From source:
 
@@ -35,14 +37,14 @@ From source:
 python -m venv .venv
 . .venv/bin/activate
 pip install -e .
-bluearch-core start --daemon
+bluearch-aws-core start --daemon
 ```
 
 ## Local Development
 
 ```bash
 . .venv/bin/activate
-bluearch-core start --host 127.0.0.1 --port 8094
+bluearch-aws-core start --host 127.0.0.1 --port 8094
 ```
 
 Shortcut:
@@ -83,8 +85,8 @@ Press `Ctrl-C` to stop the whole source stack.
 For installed/Homebrew usage, use the packaged runtime manager instead:
 
 ```bash
-bluearch-core start --daemon
-bluearch-core stop
+bluearch-aws-core start --daemon
+bluearch-aws-core stop
 ```
 
 Useful endpoints:
