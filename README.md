@@ -117,10 +117,10 @@ Tagged releases are published from GitHub Actions after Linux and signed/notariz
 ```bash
 sha256sum -c SHA256SUMS
 # macOS: shasum -a 256 -c SHA256SUMS
-gh attestation verify bluearch-core-linux-x86_64.tar.gz --repo bluearchio/bluearch-aws-core
+gh attestation verify bluearch-aws-core-linux-x86_64.tar.gz --repo bluearchio/bluearch-aws-core
 ```
 
-For macOS, run the same checksum and attestation checks against `bluearch-core-macos-arm64.zip`.
+For macOS, run the same checksum and attestation checks against `bluearch-aws-core-macos-arm64.zip`.
 
 Release workflows also open a pull request against `bluearchio/homebrew-tap` to update `bluearch-aws-core`. Configure `HOMEBREW_TAP_TOKEN_2` before cutting a public tag.
 

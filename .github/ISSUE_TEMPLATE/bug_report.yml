@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Version
-      placeholder: bluearch-core --version
+      placeholder: bluearch-aws-core --version
   - type: textarea
     id: environment
     attributes:

@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BINARY_NAME: bluearch-core
+  BINARY_NAME: bluearch-aws-core
   HOMEBREW_FORMULA: bluearch-aws-core
   HOMEBREW_TAP_REPO: bluearchio/homebrew-tap
   RELEASE_TAG: ${{ github.ref_name }}

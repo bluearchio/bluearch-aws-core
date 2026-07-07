@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BINARY_NAME: bluearch-core
+  BINARY_NAME: bluearch-aws-core
 
 jobs:
   build-unsigned:
