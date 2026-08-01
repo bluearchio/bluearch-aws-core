@@ -457,6 +457,8 @@ WEB_APP_SPECS = (
     ),
 )
 
+LEGACY_PRODUCT_EXECUTABLE_NAMES = frozenset({"bluearch", "tag-manager", "cloud-governance"})
+
 
 SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b")
 COMMIT_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
@@ -691,10 +693,12 @@ def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
     explicit = os.environ.get(spec.env_var)
     if explicit:
         path = Path(explicit).expanduser()
+        if _is_legacy_product_executable(path):
+            return None
         if path.exists() and os.access(path, os.X_OK):
             return str(path)
         resolved = shutil.which(explicit)
-        if resolved:
+        if resolved and not _is_legacy_product_executable(resolved):
             return resolved
 
     workspace_root = Path(__file__).resolve().parents[2]
@@ -711,6 +715,16 @@ def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
         if resolved:
             return resolved
     return None
+
+
+def _is_legacy_product_executable(executable: str | Path) -> bool:
+    path = Path(executable).expanduser()
+    names = {path.name}
+    try:
+        names.add(path.resolve().name)
+    except OSError:
+        pass
+    return bool(names & LEGACY_PRODUCT_EXECUTABLE_NAMES)
 
 
 def _check_web_app_version(spec: WebAppSpec, executable: str) -> WebAppVersionCheck:

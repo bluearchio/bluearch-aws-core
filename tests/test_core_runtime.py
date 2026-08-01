@@ -712,6 +712,73 @@ def test_core_start_web_apps_never_executes_closed_source_path_shims(tmp_path, m
     assert not sentinel.exists()
 
 
+@pytest.mark.parametrize(
+    ("spec_key", "legacy_command"),
+    [
+        ("bluearch", "bluearch"),
+        ("tag-manager", "tag-manager"),
+        ("governance-hub", "cloud-governance"),
+    ],
+)
+@pytest.mark.parametrize("override_kind", ["bare-name", "absolute-path"])
+def test_core_start_web_apps_rejects_legacy_executable_overrides(
+    tmp_path, monkeypatch, spec_key, legacy_command, override_kind
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    legacy_bin = tmp_path / "legacy-bin"
+    legacy_bin.mkdir()
+    sentinel = tmp_path / "closed-source-override-executed"
+    legacy_executable = legacy_bin / legacy_command
+    legacy_executable.write_text(
+        "#!/bin/sh\n"
+        f"printf '%s\\n' \"$0\" > {sentinel}\n"
+        "exit 97\n"
+    )
+    legacy_executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(legacy_bin))
+
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
+    override = legacy_command if override_kind == "bare-name" else str(legacy_executable)
+    monkeypatch.setenv(spec.env_var, override)
+
+    results = cli._start_web_apps(selection=spec.commands[0], host="127.0.0.1")
+
+    assert [result.status for result in results] == ["missing"]
+    assert not sentinel.exists()
+
+
+@pytest.mark.parametrize(
+    ("spec_key", "executable_name"),
+    [
+        ("bluearch", "bluearch-aws-ops"),
+        ("tag-manager", "bluearch-aws-tags"),
+        ("governance-hub", "bluearch-aws-governance"),
+        ("bluearch", "custom-ops-launcher"),
+        ("tag-manager", "custom-tags-launcher"),
+        ("governance-hub", "custom-governance-launcher"),
+    ],
+)
+def test_resolver_accepts_public_and_custom_nonlegacy_executable_overrides(
+    tmp_path, monkeypatch, spec_key, executable_name
+):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    executable = tmp_path / executable_name
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o755)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
+    monkeypatch.setenv(spec.env_var, str(executable))
+
+    assert cli._resolve_web_app_executable(spec) == str(executable)
+
+
 def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
