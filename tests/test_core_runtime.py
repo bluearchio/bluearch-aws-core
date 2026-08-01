@@ -6,6 +6,7 @@ import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 
@@ -550,16 +551,44 @@ def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
     assert cli._is_bluearch_core_process(54310) is True
 
 
-def test_core_start_web_app_selection_accepts_aliases(tmp_path, monkeypatch):
+def test_core_start_web_app_selection_accepts_public_product_aliases(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
 
     from bluearch_core import cli
 
-    selected = cli._selected_web_apps("bluearch-cli,tagmanager,cloud-governance")
+    selected = cli._selected_web_apps(
+        "bluearch-aws-ops,bluearch-aws-tags,bluearch-aws-governance"
+    )
 
     assert [spec.key for spec in selected] == ["bluearch", "tag-manager", "governance-hub"]
+
+
+@pytest.mark.parametrize(
+    ("spec_key", "public_command"),
+    [
+        ("bluearch", "bluearch-aws-ops"),
+        ("tag-manager", "bluearch-aws-tags"),
+        ("governance-hub", "bluearch-aws-governance"),
+    ],
+)
+def test_resolver_uses_only_public_product_commands(monkeypatch, spec_key, public_command):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    looked_up = []
+
+    def fake_which(command):
+        looked_up.append(command)
+        return f"/opt/homebrew/bin/{command}" if command == public_command else None
+
+    monkeypatch.setattr(cli.shutil, "which", fake_which)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
+
+    assert cli._resolve_web_app_executable(spec) == f"/opt/homebrew/bin/{public_command}"
+    assert not {"bluearch", "tag-manager", "cloud-governance"} & set(looked_up)
 
 
 def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
@@ -575,7 +604,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
     monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "30")
 
     def fake_resolve(spec):
-        return f"/bin/{spec.key}"
+        return f"/bin/{spec.commands[0]}"
 
     class Result:
         returncode = 0
@@ -605,7 +634,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
 
     expected_commands = [
         [
-            "/bin/bluearch",
+            "/bin/bluearch-aws-ops",
             "web",
             "start",
             "--daemon",
@@ -616,7 +645,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
             "--no-browser",
         ],
         [
-            "/bin/tag-manager",
+            "/bin/bluearch-aws-tags",
             "web",
             "start",
             "--daemon",
@@ -627,7 +656,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
             "--no-browser",
         ],
         [
-            "/bin/governance-hub",
+            "/bin/bluearch-aws-governance",
             "web",
             "start",
             "--daemon",
@@ -639,6 +668,48 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
     ]
     assert {tuple(command) for command in commands} == {tuple(command) for command in expected_commands}
     assert [result.status for result in results] == ["started", "started", "started"]
+
+
+def test_core_start_web_apps_never_executes_closed_source_path_shims(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from bluearch_core import cli
+
+    legacy_bin = tmp_path / "legacy-bin"
+    public_bin = tmp_path / "public-bin"
+    legacy_bin.mkdir()
+    public_bin.mkdir()
+    sentinel = tmp_path / "closed-source-command-executed"
+
+    for command in ("bluearch", "tag-manager", "cloud-governance"):
+        shim = legacy_bin / command
+        shim.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$0\" > {sentinel}\n"
+            "exit 97\n"
+        )
+        shim.chmod(0o755)
+
+    for command in ("bluearch-aws-ops", "bluearch-aws-tags", "bluearch-aws-governance"):
+        shim = public_bin / command
+        shim.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then\n"
+            "  printf '0.0.0\\n'\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        shim.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{legacy_bin}{os.pathsep}{public_bin}")
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+
+    results = cli._start_web_apps(selection="all", host="127.0.0.1")
+
+    assert [result.status for result in results] == ["started", "started", "started"]
+    assert not sentinel.exists()
 
 
 def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
@@ -656,12 +727,12 @@ def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
         stderr = ""
 
     def fake_resolve(spec):
-        return f"/bin/{spec.key}"
+        return f"/bin/{spec.commands[0]}"
 
     def fake_run(cmd, check=False, capture_output=False, text=False, env=None, timeout=None):
         if cmd[1:] == ["--version"]:
             return Result()
-        if cmd[0] == "/bin/tag-manager":
+        if cmd[0] == "/bin/bluearch-aws-tags":
             exc = cli.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
             exc.stdout = ""
             exc.stderr = ""
@@ -675,7 +746,7 @@ def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
     results = cli._start_web_apps(selection="all", host="127.0.0.1")
 
     assert [result.status for result in results] == ["started", "failed", "started"]
-    assert "Timed out starting Tag Manager" in results[1].message
+    assert "Timed out starting bluearch-aws-tags" in results[1].message
 
 
 def test_core_start_web_apps_reports_missing_products(tmp_path, monkeypatch):
@@ -704,7 +775,7 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "4")
 
     def fake_resolve(spec):
-        return f"/bin/{spec.key}"
+        return f"/bin/{spec.commands[0]}"
 
     class Result:
         returncode = 0
@@ -721,9 +792,9 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
 
     assert failures == 0
     assert commands == [
-        ["/bin/bluearch", "web", "stop"],
-        ["/bin/tag-manager", "web", "stop"],
-        ["/bin/governance-hub", "web", "stop"],
+        ["/bin/bluearch-aws-ops", "web", "stop"],
+        ["/bin/bluearch-aws-tags", "web", "stop"],
+        ["/bin/bluearch-aws-governance", "web", "stop"],
     ]
 
 
@@ -738,14 +809,14 @@ def test_core_stop_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
     commands = []
 
     def fake_resolve(spec):
-        return f"/bin/{spec.key}"
+        return f"/bin/{spec.commands[0]}"
 
     class Result:
         returncode = 0
 
     def fake_run(cmd, check=False, timeout=None):
         commands.append(cmd)
-        if cmd[0] == "/bin/tag-manager":
+        if cmd[0] == "/bin/bluearch-aws-tags":
             raise cli.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
         return Result()
 
@@ -756,9 +827,9 @@ def test_core_stop_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
 
     assert failures == 1
     assert commands == [
-        ["/bin/bluearch", "web", "stop"],
-        ["/bin/tag-manager", "web", "stop"],
-        ["/bin/governance-hub", "web", "stop"],
+        ["/bin/bluearch-aws-ops", "web", "stop"],
+        ["/bin/bluearch-aws-tags", "web", "stop"],
+        ["/bin/bluearch-aws-governance", "web", "stop"],
     ]
 
 

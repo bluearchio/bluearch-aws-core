@@ -29,8 +29,6 @@ export PATH="$HOME/.local/bin:$PATH"
 bluearch-aws-core start --daemon
 ```
 
-`bluearch-core` is also installed as a shorter compatibility command.
-
 From source:
 
 ```bash
@@ -82,12 +80,20 @@ This starts:
 
 Press `Ctrl-C` to stop the whole source stack.
 
-For installed/Homebrew usage, use the packaged runtime manager instead:
+For installed/Homebrew usage, use the packaged runtime manager to start Core
+and its managed product dashboards:
 
 ```bash
 bluearch-aws-core start --daemon
-bluearch-aws-core stop
+bluearch-aws-core status
 ```
+
+The loopback services use these ports:
+
+- Core: `http://127.0.0.1:8094`
+- Ops: `http://127.0.0.1:8095`
+- Tags: `http://127.0.0.1:8096`
+- Governance: `http://127.0.0.1:8097`
 
 Useful endpoints:
 

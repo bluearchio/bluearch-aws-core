@@ -69,7 +69,10 @@ def start(
     web_apps: str = typer.Option(
         "all",
         "--web-apps",
-        help="Comma-separated web apps to start when daemonized: all, bluearch, tag-manager, governance-hub.",
+        help=(
+            "Comma-separated web apps to start when daemonized: all, bluearch-aws-ops, "
+            "bluearch-aws-tags, bluearch-aws-governance."
+        ),
         hidden=True,
     ),
     web_host: str = typer.Option(
@@ -137,7 +140,10 @@ def stop(
     web_apps: str = typer.Option(
         "all",
         "--web-apps",
-        help="Comma-separated web apps to stop: all, bluearch, tag-manager, governance-hub.",
+        help=(
+            "Comma-separated web apps to stop: all, bluearch-aws-ops, bluearch-aws-tags, "
+            "bluearch-aws-governance."
+        ),
     ),
 ):
     """Stop the daemon and product web dashboard daemons."""
@@ -418,10 +424,10 @@ class WebAppVersionCheck:
 WEB_APP_SPECS = (
     WebAppSpec(
         "bluearch",
-        "BlueArch",
-        "bluearch web",
+        "bluearch-aws-ops",
+        "bluearch-aws-ops web",
         "BLUEARCH_CORE_BLUEARCH_CMD",
-        ("bluearch-local", "bluearch"),
+        ("bluearch-aws-ops", "bluearch-local"),
         8095,
         "brew install bluearchio/tap/bluearch-aws-ops",
         "pipx install -e ../bluearch-aws-ops",
@@ -429,10 +435,10 @@ WEB_APP_SPECS = (
     ),
     WebAppSpec(
         "tag-manager",
-        "Tag Manager",
-        "tag-manager web",
+        "bluearch-aws-tags",
+        "bluearch-aws-tags web",
         "BLUEARCH_CORE_TAG_MANAGER_CMD",
-        ("tag-manager-local", "tag-manager"),
+        ("bluearch-aws-tags", "tag-manager-local"),
         8096,
         "brew install bluearchio/tap/bluearch-aws-tags",
         "pipx install -e ../bluearch-aws-tags",
@@ -440,10 +446,10 @@ WEB_APP_SPECS = (
     ),
     WebAppSpec(
         "governance-hub",
-        "Governance Hub",
-        "governance-hub web",
+        "bluearch-aws-governance",
+        "bluearch-aws-governance web",
         "BLUEARCH_CORE_GOVERNANCE_CMD",
-        ("cloud-governance-local", "cloud-governance"),
+        ("bluearch-aws-governance", "cloud-governance-local"),
         8097,
         "brew install bluearchio/tap/bluearch-aws-governance",
         "pipx install -e ../bluearch-aws-governance",
@@ -666,19 +672,18 @@ def _selected_web_apps(selection: str) -> list[WebAppSpec]:
         return list(WEB_APP_SPECS)
 
     aliases = {
-        "bluearch-cli": "bluearch",
-        "tagmanager": "tag-manager",
-        "tag-manager-cli": "tag-manager",
-        "governance": "governance-hub",
-        "cloud-governance": "governance-hub",
+        "bluearch-aws-ops": "bluearch",
+        "bluearch-aws-tags": "tag-manager",
+        "bluearch-aws-governance": "governance-hub",
     }
-    normalized = {aliases.get(item, item) for item in requested}
-    known = {spec.key for spec in WEB_APP_SPECS}
-    unknown = sorted(normalized - known)
+    unknown = sorted(requested - set(aliases))
     if unknown:
         console.print(f"[red]Unknown web app selection: {', '.join(unknown)}[/red]")
-        console.print("[dim]Use all, bluearch, tag-manager, or governance-hub.[/dim]")
+        console.print(
+            "[dim]Use all, bluearch-aws-ops, bluearch-aws-tags, or bluearch-aws-governance.[/dim]"
+        )
         raise typer.Exit(1)
+    normalized = {aliases[item] for item in requested}
     return [spec for spec in WEB_APP_SPECS if spec.key in normalized]
 
 
