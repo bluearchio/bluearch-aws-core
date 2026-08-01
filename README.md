@@ -17,9 +17,13 @@ This repo is not a hosted auth service, analytics collector, commercial license 
 
 ```bash
 brew tap bluearchio/tap
+brew trust --formula bluearchio/tap/bluearch-aws-core
 brew install bluearchio/tap/bluearch-aws-core
 bluearch-aws-core start --daemon
+bluearch-aws-core status
 ```
+
+Formula-specific trust is required by Homebrew 6 and is intentionally narrower than trusting the entire tap.
 
 Linux:
 
