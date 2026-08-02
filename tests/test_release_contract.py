@@ -14,7 +14,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+DEVELOPMENT_BINARIES_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "development-binaries.yml"
 DEVELOPMENT_QUALITY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "development-quality.yml"
+RELEASE_PREFLIGHT_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release-preflight.yml"
 SCORECARD_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "scorecard.yml"
 
 
@@ -45,10 +47,33 @@ def test_release_graph_gates_both_builds_and_publication_on_verification():
 
     assert _needs(jobs["linux"]) == {"verify"}
     assert _needs(jobs["macos"]) == {"verify"}
-    assert _needs(jobs["publish"]) == {"verify", "linux", "macos"}
+    assert _needs(jobs["sbom"]) == {"linux", "macos"}
+    assert _needs(jobs["publish"]) == {"verify", "linux", "macos", "sbom"}
     assert _needs(jobs["homebrew"]) == {"publish"}
     assert any(step.get("name") == "Run full test suite" for step in jobs["verify"]["steps"])
     assert any(step.get("name") == "Validate release workflow schema" for step in jobs["verify"]["steps"])
+
+
+def test_expensive_development_binaries_are_manual_and_cancel_duplicates():
+    workflow = yaml.load(
+        DEVELOPMENT_BINARIES_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    }
+
+
+def test_release_concurrency_is_scoped_per_tag_without_cancelling_releases():
+    concurrency = _workflow()["concurrency"]
+
+    assert concurrency == {
+        "group": "release-${{ github.ref_name }}",
+        "cancel-in-progress": "false",
+    }
 
 
 def test_normal_ci_runs_on_dev_before_main_promotion():
@@ -130,38 +155,114 @@ def test_release_credentials_fail_fast_after_source_validation():
     assert '"$can_push" != "true"' in gate
     assert '"$auto_merge" != "true"' in gate
     assert 'GH_TOKEN="$HOMEBREW_TAP_TOKEN_2" gh pr list' in gate
+    assert "base64 --decode" in gate
+    assert "openssl pkcs12" in gate
+    assert "-legacy" in gate
+    assert "-passin env:MACOS_CERTIFICATE_PASSWORD" in gate
+    assert "-noout >/dev/null 2>&1" in gate
+    assert gate.index("base64 --decode") < gate.index("openssl pkcs12") < gate.index("api_notarization_ready=0")
     assert "GH_TOKEN" not in credentials["env"]
     assert "secrets." not in gate
 
 
-def test_release_extracts_verified_final_archives_for_sbom_generation():
+def test_manual_release_preflight_is_cheap_and_validates_all_required_credentials():
+    workflow_text = RELEASE_PREFLIGHT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow = yaml.load(workflow_text, Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["validate"]
+    step = _step(job, "Validate release preflight")
+    gate = step["run"]
+
+    assert set(workflow["on"]) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    assert workflow["concurrency"] == {
+        "group": "${{ github.workflow }}-${{ github.ref }}",
+        "cancel-in-progress": "true",
+    }
+    assert workflow["env"]["HOMEBREW_TAP_REPO"] == "bluearchio/homebrew-tap"
+    assert job["runs-on"] == "ubuntu-24.04"
+    assert job["timeout-minutes"] == "5"
+    assert len(job["steps"]) == 1
+    assert step["env"] == {
+        "MACOS_CERTIFICATE_P12_BASE64": "${{ secrets.MACOS_CERTIFICATE_P12_BASE64 || secrets.APPLE_CERTIFICATE_BASE64 || secrets.MACOS_CERTIFICATE }}",
+        "MACOS_CERTIFICATE_PASSWORD": "${{ secrets.MACOS_CERTIFICATE_PASSWORD || secrets.APPLE_CERTIFICATE_PASSWORD || secrets.MACOS_CERTIFICATE_PWD }}",
+        "APPLE_ID": "${{ secrets.APPLE_ID }}",
+        "APPLE_ID_PASSWORD": "${{ secrets.APPLE_ID_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD }}",
+        "APPLE_TEAM_ID": "${{ secrets.APPLE_TEAM_ID }}",
+        "HOMEBREW_TAP_TOKEN_2": "${{ secrets.HOMEBREW_TAP_TOKEN_2 }}",
+    }
+    for name in (
+        "MACOS_CERTIFICATE_P12_BASE64",
+        "MACOS_CERTIFICATE_PASSWORD",
+        "APPLE_ID",
+        "APPLE_ID_PASSWORD",
+        "APPLE_TEAM_ID",
+        "HOMEBREW_TAP_TOKEN_2",
+    ):
+        assert name in gate
+    assert "base64 --decode" in gate
+    assert "openssl pkcs12" in gate
+    assert "-legacy" in gate
+    assert "-passin env:MACOS_CERTIFICATE_PASSWORD" in gate
+    assert "-noout >/dev/null 2>&1" in gate
+    assert 'GH_TOKEN="$HOMEBREW_TAP_TOKEN_2" gh api "repos/${HOMEBREW_TAP_REPO}"' in gate
+    assert ".permissions.push" in gate
+    assert ".allow_auto_merge" in gate
+    assert 'GH_TOKEN="$HOMEBREW_TAP_TOKEN_2" gh pr list' in gate
+    assert "GH_TOKEN" not in step["env"]
+    assert "secrets." not in gate
+    assert "set -x" not in gate
+    for line in gate.splitlines():
+        if "echo" in line:
+            assert "$MACOS_CERTIFICATE_P12_BASE64" not in line
+            assert "$MACOS_CERTIFICATE_PASSWORD" not in line
+            assert "$APPLE_ID_PASSWORD" not in line
+            assert "$HOMEBREW_TAP_TOKEN_2" not in line
+    for prohibited in ("actions/checkout", "actions/setup-python", "pip install", "pytest", "build_nuitka", "nuitka"):
+        assert prohibited not in workflow_text.lower()
+
+
+def test_release_generates_both_sboms_in_a_separate_linux_job():
     jobs = _workflow()["jobs"]
     linux_steps = jobs["linux"]["steps"]
     macos_steps = jobs["macos"]["steps"]
-    linux_extract = _step(jobs["linux"], "Extract final Linux archive for SBOM")
-    macos_extract = _step(jobs["macos"], "Extract final macOS archive for SBOM")
-    linux_sbom = _step(jobs["linux"], "Generate final Linux archive SBOM")
-    macos_sbom = _step(jobs["macos"], "Generate final macOS archive SBOM")
+    sbom = jobs["sbom"]
+    linux_download = _step(sbom, "Download final Linux artifact")
+    macos_download = _step(sbom, "Download final macOS artifact")
+    extract = _step(sbom, "Extract final archives for SBOM generation")
+    linux_sbom = _step(sbom, "Generate final Linux archive SBOM")
+    macos_sbom = _step(sbom, "Generate final macOS archive SBOM")
+    upload = _step(sbom, "Upload release SBOMs")
     macos_verify = _step(jobs["macos"], "Verify exact notarized macOS archive")
     macos_package = _step(jobs["macos"], "Codesign and notarize final macOS archive")
     publish_steps = jobs["publish"]["steps"]
 
-    linux_names = [step.get("name") for step in linux_steps]
-    macos_names = [step.get("name") for step in macos_steps]
-    assert linux_names.index("Verify and smoke-test final Linux archive") < linux_names.index(
-        "Extract final Linux archive for SBOM"
-    ) < linux_names.index("Generate final Linux archive SBOM")
-    assert macos_names.index("Verify exact notarized macOS archive") < macos_names.index(
-        "Smoke-test final macOS archive"
-    ) < macos_names.index("Extract final macOS archive for SBOM") < macos_names.index(
-        "Generate final macOS archive SBOM"
-    )
-    assert '"artifacts/$BINARY_NAME-linux-x86_64.tar.gz"' in linux_extract["run"]
-    assert 'sbom_dir="$RUNNER_TEMP/sbom-linux-x86_64"' in linux_extract["run"]
-    assert '"artifacts/$BINARY_NAME-macos-arm64.zip"' in macos_extract["run"]
-    assert 'sbom_dir="$RUNNER_TEMP/sbom-macos-arm64"' in macos_extract["run"]
+    assert sbom["runs-on"] == "ubuntu-24.04"
+    assert sbom["timeout-minutes"] == "15"
+    assert all("sbom" not in str(step).lower() for step in linux_steps)
+    assert all("sbom" not in str(step).lower() for step in macos_steps)
+    assert linux_download["with"] == {
+        "name": "release-linux-x86_64",
+        "path": "release-assets",
+    }
+    assert macos_download["with"] == {
+        "name": "release-macos-arm64",
+        "path": "release-assets",
+    }
+    assert 'linux_archive="release-assets/$BINARY_NAME-linux-x86_64.tar.gz"' in extract["run"]
+    assert 'macos_archive="release-assets/$BINARY_NAME-macos-arm64.zip"' in extract["run"]
+    assert 'linux_dir="$RUNNER_TEMP/sbom-linux-x86_64"' in extract["run"]
+    assert 'macos_dir="$RUNNER_TEMP/sbom-macos-arm64"' in extract["run"]
+    assert 'tar -xzf "$linux_archive"' in extract["run"]
+    assert 'unzip -q "$macos_archive"' in extract["run"]
     assert linux_sbom["with"]["path"] == "${{ runner.temp }}/sbom-linux-x86_64"
     assert macos_sbom["with"]["path"] == "${{ runner.temp }}/sbom-macos-arm64"
+    assert linux_sbom["with"]["output-file"] == "sbom-artifacts/${{ env.BINARY_NAME }}-linux-x86_64.cyclonedx.json"
+    assert macos_sbom["with"]["output-file"] == "sbom-artifacts/${{ env.BINARY_NAME }}-macos-arm64.cyclonedx.json"
+    assert upload["with"] == {
+        "name": "release-sboms",
+        "path": "sbom-artifacts/*.cyclonedx.json",
+        "if-no-files-found": "error",
+    }
     assert "--keepParent" not in macos_package["run"]
     assert 'expected_version="${RELEASE_TAG#v}"' in macos_verify["run"]
     assert '"$expected_version"' in macos_verify["run"]
