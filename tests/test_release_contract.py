@@ -114,7 +114,7 @@ def test_release_build_includes_pinned_process_identity_runtime():
     assert "--include-package=psutil" in macos_build
 
 
-def test_setuptools_security_floor_is_enforced_across_build_and_audit():
+def test_secure_compatible_build_toolchain_is_pinned_across_build_and_audit():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     workflow = yaml.load(
         DEVELOPMENT_QUALITY_WORKFLOW_PATH.read_text(encoding="utf-8"),
@@ -122,7 +122,7 @@ def test_setuptools_security_floor_is_enforced_across_build_and_audit():
     )
     audit = _step(workflow["jobs"]["dependency-audit"], "Audit Python dependencies")["run"]
 
-    assert 'requires = ["setuptools>=83", "wheel"]' in pyproject
+    assert 'requires = ["setuptools>=83", "wheel>=0.46.2"]' in pyproject
     assert 'python -m pip install -U pip "setuptools>=83"' in audit
     for requirements_path in (
         ROOT / "build-requirements.txt",
@@ -130,7 +130,9 @@ def test_setuptools_security_floor_is_enforced_across_build_and_audit():
         ROOT / "requirements-release.txt",
     ):
         requirements = requirements_path.read_text(encoding="utf-8")
+        assert re.search(r"(?m)^nuitka==4\.1\.3$", requirements), requirements_path
         assert re.search(r"(?m)^setuptools==83\.0\.0$", requirements), requirements_path
+        assert re.search(r"(?m)^wheel==0\.46\.2$", requirements), requirements_path
 
 
 def test_release_validates_cross_repo_token_before_publication():
