@@ -13,7 +13,7 @@ def configure_tls_ca_bundle() -> str | None:
     """Point Requests/OpenSSL at a CA bundle that survives daemon startup.
 
     PyInstaller one-file binaries extract certifi into a temporary _MEI
-    directory. When `bluearch-core start --daemon` spawns a child server and the
+    directory. When `bluearch-aws-core start --daemon` spawns a child server and the
     parent exits, that temporary directory can be removed while the child is
     still running. Persisting certifi's bundle under the core runtime directory
     keeps outbound HTTPS calls working after daemonization.

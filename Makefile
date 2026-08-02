@@ -8,7 +8,7 @@ PIP := $(VENV)/bin/pip
 setup:
 	$(PYTHON) -m venv $(VENV)
 	$(PIP) install -U pip
-	$(PIP) install -e . pytest httpx2
+	$(PIP) install -e '.[test]'
 
 dev:
 	PYTHONPATH=. $(PY) -m bluearch_core.cli start --host 127.0.0.1 --port 8094

@@ -15,21 +15,41 @@ This repo is not a hosted auth service, analytics collector, commercial license 
 
 ## Install
 
+Installing a fully qualified formula automatically adds the tap and trusts only
+that formula. A separate `brew tap` or `brew trust` command is not needed for a
+first-time install. See [Homebrew's tap-trust documentation](https://docs.brew.sh/Tap-Trust).
+
 ```bash
-brew tap bluearchio/tap
 brew install bluearchio/tap/bluearch-aws-core
 bluearch-aws-core start --daemon
+bluearch-aws-core status
+```
+
+`brew tap bluearchio/tap` only downloads and registers the repository; it does
+not grant trust. Whole-tap trust is unnecessary.
+
+### Recovery for an existing tap
+
+If an existing or partially completed installation refuses to load Core, trust
+only the Core formula and retry:
+
+```bash
+brew trust --formula bluearchio/tap/bluearch-aws-core
+brew install bluearchio/tap/bluearch-aws-core
 ```
 
 Linux:
 
 ```bash
-curl -fsSL https://dist.bluearch.io/install/bluearch-aws-core.sh | bash
+curl -fsSL https://github.com/bluearchio/bluearch-aws-core/releases/latest/download/install-linux.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 bluearch-aws-core start --daemon
 ```
 
-`bluearch-core` is also installed as a shorter compatibility command.
+By default, the installer downloads the verified archive and `SHA256SUMS`
+directly from GitHub Releases. Set `BLUEARCH_CORE_VERSION=vX.Y.Z` for an
+immutable release. `BLUEARCH_DIST_BASE_URL` is supported only when explicitly
+set to an approved mirror base URL.
 
 From source:
 
@@ -82,12 +102,20 @@ This starts:
 
 Press `Ctrl-C` to stop the whole source stack.
 
-For installed/Homebrew usage, use the packaged runtime manager instead:
+For installed/Homebrew usage, use the packaged runtime manager to start Core
+and its managed product dashboards:
 
 ```bash
 bluearch-aws-core start --daemon
-bluearch-aws-core stop
+bluearch-aws-core status
 ```
+
+The loopback services use these ports:
+
+- Core: `http://127.0.0.1:8094`
+- Ops: `http://127.0.0.1:8095`
+- Tags: `http://127.0.0.1:8096`
+- Governance: `http://127.0.0.1:8097`
 
 Useful endpoints:
 
@@ -122,7 +150,26 @@ gh attestation verify bluearch-aws-core-linux-x86_64.tar.gz --repo bluearchio/bl
 
 For macOS, run the same checksum and attestation checks against `bluearch-aws-core-macos-arm64.zip`.
 
-Release workflows also open a pull request against `bluearchio/homebrew-tap` to update `bluearch-aws-core`. Configure `HOMEBREW_TAP_TOKEN_2` before cutting a public tag.
+The publish job can safely resume an existing draft. If a runner stops after
+making the release public but before the job completes, an existing public
+release is accepted only when its tag target and every remote asset name and
+GitHub-provided SHA-256 digest exactly match the rebuilt local set. The workflow
+then continues without mutating it; any mismatch fails closed.
+
+After publication, a separate Homebrew job checks out
+`bluearchio/homebrew-tap` at `main`, uses its `scripts/update_formula.py` to
+generate the immutable GitHub Release URL and exact macOS archive SHA-256, and
+opens or updates `release/bluearch-aws-core-vX.Y.Z`. It requests an automatic
+squash merge and waits up to two hours for the pull request to report `MERGED`;
+the product release workflow does not succeed merely because auto-merge was
+requested. A failed Homebrew job can be rerun without republishing the immutable
+release: use GitHub Actions' **Re-run failed jobs** action. **Re-run all jobs**
+is reserved for exact crash recovery and succeeds after publication only under
+the tag-target and asset/digest equality checks above. Before creating a release
+tag, the tap must have auto-merge enabled and
+`main` protected by its required CI checks. Configure `HOMEBREW_TAP_TOKEN_2` as
+a fine-grained token for that tap with Contents and Pull requests read/write
+access.
 
 ## Security And Privacy Defaults
 

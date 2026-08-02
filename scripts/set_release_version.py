@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Set runtime and package metadata versions for release builds."""
+"""Set committed runtime and package metadata from an immutable release tag."""
 
 from __future__ import annotations
 
@@ -11,59 +11,49 @@ INIT_FILE = Path("bluearch_core/__init__.py")
 PYPROJECT_FILE = Path("pyproject.toml")
 
 
-def normalize_package_version(raw: str) -> str:
-    """Return a PEP 440-compatible package version for pyproject.toml."""
-    value = raw.strip()
-    semver = re.fullmatch(
-        r"v?(?P<base>\d+\.\d+\.\d+)(?:[-.]?(?P<pre>a|alpha|b|beta|rc)\.?(?P<pre_n>\d+))?",
-        value,
-        flags=re.IGNORECASE,
-    )
-    if semver:
-        pre = semver.group("pre")
-        if not pre:
-            return semver.group("base")
-        pre_map = {"alpha": "a", "beta": "b"}
-        return f"{semver.group('base')}{pre_map.get(pre.lower(), pre.lower())}{semver.group('pre_n')}"
-
-    if re.fullmatch(r"[a-f0-9]{7,40}", value, flags=re.IGNORECASE):
-        return f"0.0.0.dev0+{value.lower()[:12]}"
-
-    local = re.sub(r"[^A-Za-z0-9]+", ".", value).strip(".").lower()
-    if not local:
-        local = "local"
-    return f"0.0.0.dev0+{local}"
+def normalize_release_version(raw: str) -> str:
+    """Validate ``vX.Y.Z`` and return the bare committed version."""
+    value = raw
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", value):
+        raise ValueError("Release version must match vX.Y.Z")
+    return value[1:]
 
 
-def replace_once(path: Path, pattern: str, replacement: str) -> None:
+def replace_once_text(path: Path, pattern: str, replacement: str) -> str:
     text = path.read_text(encoding="utf-8")
-    updated, count = re.subn(pattern, replacement, text, count=1, flags=re.MULTILINE)
-    if count != 1:
+    matches = re.findall(pattern, text, flags=re.MULTILINE)
+    if len(matches) != 1:
         raise SystemExit(f"Unable to update version in {path}")
-    path.write_text(updated, encoding="utf-8")
+    return re.sub(pattern, replacement, text, count=1, flags=re.MULTILINE)
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print("Usage: scripts/set_release_version.py <release-tag-or-sha>", file=sys.stderr)
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 1:
+        print("Usage: scripts/set_release_version.py <vX.Y.Z>", file=sys.stderr)
         return 2
 
-    runtime_version = sys.argv[1].strip()
-    package_version = normalize_package_version(runtime_version)
+    try:
+        release_version = normalize_release_version(args[0])
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
-    replace_once(
+    init_text = replace_once_text(
         INIT_FILE,
         r'^__version__ = "[^"]+"',
-        f'__version__ = "{runtime_version}"',
+        f'__version__ = "{release_version}"',
     )
-    replace_once(
+    pyproject_text = replace_once_text(
         PYPROJECT_FILE,
         r'^version = "[^"]+"',
-        f'version = "{package_version}"',
+        f'version = "{release_version}"',
     )
+    INIT_FILE.write_text(init_text, encoding="utf-8")
+    PYPROJECT_FILE.write_text(pyproject_text, encoding="utf-8")
 
-    print(f"Runtime version: {runtime_version}")
-    print(f"Package version: {package_version}")
+    print(f"Runtime version: {release_version}")
+    print(f"Package version: {release_version}")
     return 0
 
 

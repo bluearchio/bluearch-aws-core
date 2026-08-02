@@ -3,7 +3,7 @@ name: Development Quality
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -20,10 +20,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.22"
+          go-version: "1.25"
       - name: Run actionlint
         run: |
-          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.7
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           "$HOME/go/bin/actionlint"
       - name: Run ShellCheck
         shell: bash
@@ -51,7 +51,7 @@ jobs:
           cache: pip
       - name: Audit Python dependencies
         run: |
-          python -m pip install -U pip
+          python -m pip install -U pip "setuptools>=83"
           python -m pip install -e . pip-audit
           pip-audit --local --progress-spinner off
 
