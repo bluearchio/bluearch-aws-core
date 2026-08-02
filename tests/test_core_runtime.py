@@ -2,6 +2,9 @@ import os
 import sys
 import json
 import importlib.util
+import subprocess
+import threading
+import time
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
@@ -589,8 +592,9 @@ def test_start_fails_closed_on_legacy_health_compatible_listener(tmp_path, monke
     assert web_starts == []
 
 
-def test_status_does_not_query_or_report_unverified_listener(monkeypatch):
+def test_status_does_not_query_or_report_unverified_listener(tmp_path, monkeypatch):
     _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
     from typer.testing import CliRunner
     from bluearch_core import cli
 
@@ -689,8 +693,9 @@ def test_process_snapshot_revalidation_rejects_pid_reuse(monkeypatch):
     assert cli._revalidate_public_core_snapshot(original) is None
 
 
-def test_process_termination_revalidates_before_kill(monkeypatch):
+def test_process_termination_revalidates_before_kill(tmp_path, monkeypatch):
     _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
     from bluearch_core import cli
 
     class FakeProcess:
@@ -890,6 +895,164 @@ def test_managed_record_owns_actual_onefile_listener_and_rejects_pid_reuse(
 
     PATHS.pid_path.write_text("102", encoding="utf-8")
     assert cli._read_managed_core_record() is None
+
+
+def test_core_lifecycle_lock_is_reentrant_and_serializes_another_process(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    core_home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(core_home))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    attempted = tmp_path / "child-attempted"
+    acquired = tmp_path / "child-acquired"
+    child_code = "\n".join(
+        [
+            "import sys",
+            "from pathlib import Path",
+            "from bluearch_core import cli",
+            "Path(sys.argv[1]).write_text('attempted', encoding='utf-8')",
+            "with cli._core_lifecycle_lock():",
+            "    Path(sys.argv[2]).write_text('acquired', encoding='utf-8')",
+        ]
+    )
+    child_env = os.environ.copy()
+    child_env["BLUEARCH_CORE_HOME"] = str(core_home)
+    process = None
+
+    with cli._core_lifecycle_lock():
+        with cli._core_lifecycle_lock():
+            assert PATHS.lifecycle_lock_path.exists()
+            assert PATHS.lifecycle_lock_path.stat().st_mode & 0o777 == 0o600
+        process = subprocess.Popen(
+            [sys.executable, "-c", child_code, str(attempted), str(acquired)],
+            cwd=Path(__file__).resolve().parents[1],
+            env=child_env,
+        )
+        deadline = time.monotonic() + 5
+        while not attempted.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert attempted.exists()
+        assert not acquired.exists()
+        with pytest.raises(subprocess.TimeoutExpired):
+            process.wait(timeout=0.1)
+
+    assert process.wait(timeout=5) == 0
+    assert acquired.read_text(encoding="utf-8") == "acquired"
+
+
+def test_listener_verification_blocks_identity_creation_during_enumeration(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    snapshots = _onefile_tree_snapshots(cli)
+    new_record = cli.ManagedCoreProcessRecord(
+        listener=cli._process_identity(snapshots[101]),
+        launcher=cli._process_identity(snapshots[100]),
+    )
+    writer_attempted = threading.Event()
+    writer_finished = threading.Event()
+    writers = []
+
+    def write_record():
+        writer_attempted.set()
+        cli._write_managed_core_record(new_record)
+        writer_finished.set()
+
+    def listener_pids(port):
+        writer = threading.Thread(target=write_record)
+        writers.append(writer)
+        writer.start()
+        assert writer_attempted.wait(timeout=1)
+        assert not writer_finished.wait(timeout=0.1)
+        assert not PATHS.identity_path.exists()
+        return {998}
+
+    monkeypatch.setattr(cli, "_listener_pids", listener_pids)
+    monkeypatch.setattr(
+        cli,
+        "_capture_process_snapshot",
+        lambda pid, process=None: snapshots.get(pid),
+    )
+
+    verified = cli._verified_public_core_listeners(8094)
+    for writer in writers:
+        writer.join(timeout=5)
+
+    assert [snapshot.pid for snapshot in verified] == [998]
+    assert writer_finished.is_set()
+    assert cli._read_managed_core_record() == new_record
+
+
+def test_stale_cleanup_cannot_delete_record_written_by_waiting_lifecycle_participant(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    snapshots = _onefile_tree_snapshots(cli)
+    old_record = cli.ManagedCoreProcessRecord(
+        listener=cli._process_identity(snapshots[101]),
+        launcher=cli._process_identity(snapshots[100]),
+    )
+    new_listener = _fake_core_snapshot(cli, pid=201, create_time=201.0)
+    new_launcher = _fake_core_snapshot(cli, pid=200, create_time=200.0)
+    new_record = cli.ManagedCoreProcessRecord(
+        listener=cli._process_identity(new_listener),
+        launcher=cli._process_identity(new_launcher),
+    )
+    cli._write_managed_core_record(old_record)
+    running = {100, 101}
+    writer_attempted = threading.Event()
+    writer_finished = threading.Event()
+    writers = []
+
+    def replace_record():
+        writer_attempted.set()
+        cli._write_managed_core_record(new_record)
+        writer_finished.set()
+
+    def fake_terminate(snapshot, expected_identity=None):
+        if not writers:
+            writer = threading.Thread(target=replace_record)
+            writers.append(writer)
+            writer.start()
+            assert writer_attempted.wait(timeout=1)
+            assert not writer_finished.wait(timeout=0.1)
+            assert cli._read_managed_core_record() == old_record
+        running.discard(snapshot.pid)
+        return True
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {101})
+    monkeypatch.setattr(
+        cli,
+        "_snapshot_matching_identity",
+        lambda identity: snapshots[identity.pid] if identity.pid in running else None,
+    )
+    monkeypatch.setattr(
+        cli,
+        "_public_core_snapshot",
+        lambda pid: pytest.fail("a managed record must disable public-name fallback"),
+    )
+    monkeypatch.setattr(cli, "_terminate_process", fake_terminate)
+
+    assert cli._stop_known_core_servers(8094) == [101, 100]
+    for writer in writers:
+        writer.join(timeout=5)
+
+    assert writer_finished.is_set()
+    assert cli._read_managed_core_record() == new_record
 
 
 def test_stop_handles_managed_onefile_listener_then_launcher_without_unrelated_process(

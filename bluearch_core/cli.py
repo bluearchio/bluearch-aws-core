@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
 import signal
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Iterator, Literal
 
 import psutil
 import requests
@@ -51,6 +55,73 @@ WEB_APP_STOP_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_STOP_TIMEOUT_SECONDS"
 PUBLIC_CORE_EXECUTABLE = "bluearch-aws-core"
 PUBLIC_CORE_LOG_NAME = "bluearch-aws-core.log"
 PUBLIC_CORE_EXECUTABLE_NAMES = frozenset({PUBLIC_CORE_EXECUTABLE, f"{PUBLIC_CORE_EXECUTABLE}.bin"})
+_LIFECYCLE_MUTEX = threading.RLock()
+_LIFECYCLE_STATE = threading.local()
+
+
+def _open_lifecycle_lock() -> int:
+    """Open the persistent lifecycle lock without following a replacement symlink."""
+    try:
+        PATHS.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(PATHS.lifecycle_lock_path, flags, 0o600)
+    except OSError as exc:
+        raise PermissionError(
+            f"Unable to open Core lifecycle lock {PATHS.lifecycle_lock_path}: {exc}"
+        ) from exc
+
+    try:
+        lock_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(lock_stat.st_mode):
+            raise PermissionError(
+                f"Core lifecycle lock is not a regular file: {PATHS.lifecycle_lock_path}"
+            )
+        if hasattr(os, "getuid") and lock_stat.st_uid != os.getuid():
+            raise PermissionError(
+                f"Core lifecycle lock is not owned by the current user: "
+                f"{PATHS.lifecycle_lock_path}"
+            )
+        os.fchmod(descriptor, 0o600)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+@contextmanager
+def _core_lifecycle_lock() -> Iterator[None]:
+    """Serialize Core lifecycle state and signals across threads and processes."""
+    with _LIFECYCLE_MUTEX:
+        depth = getattr(_LIFECYCLE_STATE, "depth", 0)
+        if depth:
+            _LIFECYCLE_STATE.depth = depth + 1
+            try:
+                yield
+            finally:
+                _LIFECYCLE_STATE.depth -= 1
+            return
+
+        descriptor = _open_lifecycle_lock()
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise PermissionError(
+                    f"Unable to acquire Core lifecycle lock "
+                    f"{PATHS.lifecycle_lock_path}: {exc}"
+                ) from exc
+            _LIFECYCLE_STATE.depth = 1
+            try:
+                yield
+            finally:
+                _LIFECYCLE_STATE.depth = 0
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
 
 
 @app.callback(invoke_without_command=True)
@@ -90,26 +161,40 @@ def start(
     """Start the local BlueArch Core API."""
     PATHS.ensure()
     configure_tls_ca_bundle()
+    managed: ManagedCoreProcessRecord | None = None
     try:
-        _stop_known_core_servers(port, host)
+        with _core_lifecycle_lock():
+            _stop_known_core_servers(port, host)
+            if not _is_port_available(host, port):
+                console.print(
+                    f"[red]Port {port} is already in use by a process that was not "
+                    f"verified as {PUBLIC_CORE_EXECUTABLE}.[/red]"
+                )
+                console.print(
+                    f"[dim]Inspect it with: "
+                    f"lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]"
+                )
+                raise typer.Exit(1)
+            ensure_service_token()
+            migrate_database(import_legacy=True)
+            if daemon:
+                log_path = PATHS.log_dir / PUBLIC_CORE_LOG_NAME
+                cmd = _daemon_server_command(host, port)
+                with log_path.open("ab") as log:
+                    process = subprocess.Popen(
+                        cmd,
+                        stdout=log,
+                        stderr=log,
+                        start_new_session=True,
+                    )
+                managed = _wait_for_daemon(process, host, port, log_path)
+                _write_managed_core_record(managed)
     except PermissionError as exc:
         console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} could not update its local runtime files.[/red]")
         console.print(f"[dim]{exc}[/dim]")
         console.print("[cyan]Fix permissions and retry:[/cyan] chown -R $(whoami) ~/.bluearch-core")
         raise typer.Exit(1) from exc
-    if not _is_port_available(host, port):
-        console.print(f"[red]Port {port} is already in use by a process that was not verified as {PUBLIC_CORE_EXECUTABLE}.[/red]")
-        console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
-        raise typer.Exit(1)
-    ensure_service_token()
-    migrate_database(import_legacy=True)
-    if daemon:
-        log_path = PATHS.log_dir / PUBLIC_CORE_LOG_NAME
-        cmd = _daemon_server_command(host, port)
-        with log_path.open("ab") as log:
-            process = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
-        managed = _wait_for_daemon(process, host, port, log_path)
-        _write_managed_core_record(managed)
+    if managed is not None:
         console.print(
             f"[green]{PUBLIC_CORE_EXECUTABLE}:[/green] "
             f"http://{host}:{port} (pid {managed.listener.pid})"
@@ -149,19 +234,27 @@ def stop(
     """Stop the daemon and product web dashboard daemons."""
     PATHS.ensure()
     web_failures = _stop_web_apps(selection=web_apps)
-    stopped = _stop_known_core_servers(port, host)
-    if stopped:
-        console.print(f"[green]Stopped {PUBLIC_CORE_EXECUTABLE}.[/green]")
-        if web_failures:
-            raise typer.Exit(1)
-        return
+    try:
+        with _core_lifecycle_lock():
+            stopped = _stop_known_core_servers(port, host)
+            if stopped:
+                console.print(f"[green]Stopped {PUBLIC_CORE_EXECUTABLE}.[/green]")
+                if web_failures:
+                    raise typer.Exit(1)
+                return
 
-    if not _listener_pids(port):
-        console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
-        _unlink_managed_core_record()
-        if web_failures:
-            raise typer.Exit(1)
-        return
+            if not _listener_pids(port):
+                console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
+                _unlink_managed_core_record()
+                if web_failures:
+                    raise typer.Exit(1)
+                return
+    except PermissionError as exc:
+        console.print(
+            f"[red]{PUBLIC_CORE_EXECUTABLE} could not inspect its local runtime files.[/red]"
+        )
+        console.print(f"[dim]{exc}[/dim]")
+        raise typer.Exit(1) from exc
 
     console.print(
         f"[red]Port {port} is in use, but its listener was not verified as "
@@ -174,8 +267,19 @@ def stop(
 @app.command()
 def status(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
     """Show local daemon status."""
-    listeners = _verified_public_core_listeners(port)
-    pid = next((snapshot.pid for snapshot in listeners if snapshot.pid == _read_pid()), None)
+    PATHS.ensure()
+    try:
+        with _core_lifecycle_lock():
+            listeners = _verified_public_core_listeners(port)
+            recorded_pid = _read_pid()
+            unverified_listener = not listeners and bool(_listener_pids(port))
+    except PermissionError as exc:
+        console.print(f"Process: unavailable ({exc})")
+        raise typer.Exit(1) from exc
+    pid = next(
+        (snapshot.pid for snapshot in listeners if snapshot.pid == recorded_pid),
+        None,
+    )
     if pid is None and listeners:
         pid = listeners[0].pid
     running = bool(listeners)
@@ -183,7 +287,7 @@ def status(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
     if pid:
         console.print(f"PID: {pid}")
     if not running:
-        if _listener_pids(port):
+        if unverified_listener:
             console.print("API: unverified listener (not queried)")
         else:
             console.print("API: unavailable")
@@ -230,6 +334,15 @@ class ManagedCoreProcessRecord:
 
 def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
     """Stop persisted identities, falling back to public names only without a record."""
+    with _core_lifecycle_lock():
+        return _stop_known_core_servers_locked(target_port, host)
+
+
+def _stop_known_core_servers_locked(
+    target_port: int,
+    host: str = DEFAULT_HOST,
+) -> list[int]:
+    """Perform stop selection, signalling, and stale cleanup under the lifecycle lock."""
     identity_record_exists = _managed_core_identity_record_exists()
     record = _read_managed_core_record()
     identity_record_exists = (
@@ -448,6 +561,11 @@ def _record_identity_for_pid(
 
 
 def _verified_public_core_listeners(port: int) -> list[ProcessSnapshot]:
+    with _core_lifecycle_lock():
+        return _verified_public_core_listeners_locked(port)
+
+
+def _verified_public_core_listeners_locked(port: int) -> list[ProcessSnapshot]:
     record = _read_managed_core_record()
     verified: list[ProcessSnapshot] = []
     for pid in sorted(_listener_pids(port)):
@@ -469,6 +587,14 @@ def _verified_public_core_listeners(port: int) -> list[ProcessSnapshot]:
 
 
 def _terminate_process(
+    snapshot: ProcessSnapshot,
+    expected_identity: ProcessIdentity | None = None,
+) -> bool:
+    with _core_lifecycle_lock():
+        return _terminate_process_locked(snapshot, expected_identity)
+
+
+def _terminate_process_locked(
     snapshot: ProcessSnapshot,
     expected_identity: ProcessIdentity | None = None,
 ) -> bool:
@@ -581,6 +707,11 @@ def _owned_listener_snapshots(
 
 
 def _stop_launched_core_tree(launcher: ProcessSnapshot, port: int) -> None:
+    with _core_lifecycle_lock():
+        _stop_launched_core_tree_locked(launcher, port)
+
+
+def _stop_launched_core_tree_locked(launcher: ProcessSnapshot, port: int) -> None:
     for listener in _owned_listener_snapshots(_listener_pids(port), launcher):
         if listener.pid == launcher.pid:
             continue
@@ -594,6 +725,16 @@ def _stop_launched_core_tree(launcher: ProcessSnapshot, port: int) -> None:
 
 
 def _wait_for_daemon(
+    process: subprocess.Popen,
+    host: str,
+    port: int,
+    log_path: Path,
+) -> ManagedCoreProcessRecord:
+    with _core_lifecycle_lock():
+        return _wait_for_daemon_locked(process, host, port, log_path)
+
+
+def _wait_for_daemon_locked(
     process: subprocess.Popen,
     host: str,
     port: int,
@@ -1447,6 +1588,11 @@ def _identity_from_payload(value: object) -> ProcessIdentity | None:
 
 
 def _write_managed_core_record(record: ManagedCoreProcessRecord) -> None:
+    with _core_lifecycle_lock():
+        _write_managed_core_record_locked(record)
+
+
+def _write_managed_core_record_locked(record: ManagedCoreProcessRecord) -> None:
     payload = {
         "schema": 1,
         "listener": _identity_payload(record.listener),
@@ -1472,6 +1618,11 @@ def _write_managed_core_record(record: ManagedCoreProcessRecord) -> None:
 
 
 def _read_managed_core_record() -> ManagedCoreProcessRecord | None:
+    with _core_lifecycle_lock():
+        return _read_managed_core_record_locked()
+
+
+def _read_managed_core_record_locked() -> ManagedCoreProcessRecord | None:
     try:
         raw = PATHS.identity_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -1495,6 +1646,11 @@ def _read_managed_core_record() -> ManagedCoreProcessRecord | None:
 
 def _managed_core_identity_record_exists() -> bool:
     """Treat an inaccessible identity path as present so process cleanup fails closed."""
+    with _core_lifecycle_lock():
+        return _managed_core_identity_record_exists_locked()
+
+
+def _managed_core_identity_record_exists_locked() -> bool:
     try:
         PATHS.identity_path.lstat()
     except FileNotFoundError:
@@ -1505,6 +1661,11 @@ def _managed_core_identity_record_exists() -> bool:
 
 
 def _read_pid() -> int | None:
+    with _core_lifecycle_lock():
+        return _read_pid_locked()
+
+
+def _read_pid_locked() -> int | None:
     if not PATHS.pid_path.exists():
         return None
     try:
@@ -1514,6 +1675,11 @@ def _read_pid() -> int | None:
 
 
 def _unlink_managed_core_record() -> None:
+    with _core_lifecycle_lock():
+        _unlink_managed_core_record_locked()
+
+
+def _unlink_managed_core_record_locked() -> None:
     PATHS.pid_path.unlink(missing_ok=True)
     PATHS.identity_path.unlink(missing_ok=True)
 

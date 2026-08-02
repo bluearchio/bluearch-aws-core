@@ -20,6 +20,7 @@ class CorePaths:
     db_path: Path
     pid_path: Path
     identity_path: Path
+    lifecycle_lock_path: Path
     service_token_path: Path
 
     @classmethod
@@ -37,6 +38,7 @@ class CorePaths:
             db_path=db_path,
             pid_path=runtime_dir / "bluearch-aws-core.pid",
             identity_path=runtime_dir / "bluearch-aws-core.identity.json",
+            lifecycle_lock_path=runtime_dir / "bluearch-aws-core.lifecycle.lock",
             service_token_path=runtime_dir / "api-token",
         )
 
