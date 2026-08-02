@@ -20,10 +20,99 @@ env:
   RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
+  verify:
+    name: Verify release tag and source
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e . pytest httpx2 PyYAML
+          python -m pip check
+      - name: Validate tag, committed version, and main SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "::error::Release must run from an immutable tag."
+            exit 1
+          fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag ${RELEASE_TAG} must use the exact vX.Y.Z format."
+            exit 1
+          fi
+          VERSION="$(python - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          package_version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          runtime_text = Path("bluearch_core/__init__.py").read_text(encoding="utf-8")
+          runtime_match = re.search(r'^__version__ = "([^"]+)"$', runtime_text, re.MULTILINE)
+          if runtime_match is None:
+              raise SystemExit("Unable to read bluearch_core runtime version")
+          runtime_version = runtime_match.group(1)
+          if package_version != runtime_version:
+              raise SystemExit(f"Version mismatch: package={package_version}, runtime={runtime_version}")
+          print(package_version)
+          PY
+          )"
+          if [[ "${RELEASE_TAG}" != "v${VERSION}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} must equal v${VERSION}."
+            exit 1
+          fi
+          git fetch --no-tags origin \
+            +main:refs/remotes/origin/main \
+            +dev:refs/remotes/origin/dev
+          TAG_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          HEAD_SHA="$(git rev-parse "HEAD^{commit}")"
+          MAIN_SHA="$(git rev-parse "origin/main^{commit}")"
+          if [[ "${TAG_SHA}" != "${HEAD_SHA}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} (${TAG_SHA}) does not match checked-out HEAD (${HEAD_SHA})."
+            exit 1
+          fi
+          if [[ "${HEAD_SHA}" != "${MAIN_SHA}" ]]; then
+            echo "::error::Checked-out HEAD (${HEAD_SHA}) does not match origin/main (${MAIN_SHA})."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "origin/dev^{commit}" "${TAG_SHA}"; then
+            echo "::error::Tag ${RELEASE_TAG} does not contain the promoted origin/dev history."
+            exit 1
+          fi
+      - name: Run full test suite
+        run: python -m pytest
+      - name: Compile Python sources
+        run: python -m compileall bluearch_core
+      - name: Validate release shell scripts
+        shell: bash
+        run: >-
+          bash -n scripts/build_nuitka_linux.sh scripts/build_nuitka_macos.sh
+          scripts/install-linux.sh scripts/verify_macos_artifact.sh
+      - name: Validate release workflow schema
+        shell: bash
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$HOME/go/bin/actionlint" .github/workflows/release.yml
+
   linux:
-    name: Linux release binary
+    name: Verified Linux release binary
     runs-on: ubuntu-22.04
-    if: startsWith(github.ref_name, 'v')
+    needs: verify
     permissions:
       contents: read
     steps:
@@ -43,16 +132,40 @@ jobs:
           python -m pip check
       - name: Build Linux binary
         run: bash scripts/build_nuitka_linux.sh
-      - name: Package Linux asset
+      - name: Package final Linux asset
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p artifacts
           tar -C dist -czf "artifacts/$BINARY_NAME-linux-x86_64.tar.gz" "$BINARY_NAME"
           install -m 0755 scripts/install-linux.sh artifacts/install-linux.sh
-      - name: Generate Linux SBOM
+      - name: Verify and smoke-test final Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="artifacts/$BINARY_NAME-linux-x86_64.tar.gz"
+          listing="$(tar -tzf "$archive")"
+          if [[ "$listing" != "$BINARY_NAME" ]]; then
+            echo "::error::Linux archive must contain exactly the top-level $BINARY_NAME binary."
+            exit 1
+          fi
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          tar -xzf "$archive" -C "$smoke_dir" --no-same-owner --no-same-permissions
+          test -x "$smoke_dir/$BINARY_NAME"
+          file "$smoke_dir/$BINARY_NAME" | grep -Eq 'ELF 64-bit.*x86-64'
+          expected_version="$BINARY_NAME ${RELEASE_TAG#v}"
+          actual_version="$("$smoke_dir/$BINARY_NAME" --version)"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "::error::Expected exact version output '$expected_version', got '$actual_version'."
+            exit 1
+          fi
+          "$smoke_dir/$BINARY_NAME" --help >/dev/null
+          BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
+      - name: Generate final Linux archive SBOM
         uses: anchore/sbom-action@v0.24.0
         with:
-          path: .
+          path: artifacts/${{ env.BINARY_NAME }}-linux-x86_64.tar.gz
           format: cyclonedx-json
           output-file: artifacts/${{ env.BINARY_NAME }}-linux-x86_64.cyclonedx.json
           upload-artifact: false
@@ -64,9 +177,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: Signed macOS release binary
+    name: Verified signed macOS release binary
     runs-on: macos-14
-    if: startsWith(github.ref_name, 'v')
+    needs: verify
     permissions:
       contents: read
     steps:
@@ -86,16 +199,6 @@ jobs:
           python -m pip check
       - name: Build unsigned macOS binary
         run: bash scripts/build_nuitka_macos.sh
-      - name: Prepare macOS artifacts directory
-        run: mkdir -p artifacts
-      - name: Generate macOS SBOM
-        uses: anchore/sbom-action@v0.24.0
-        with:
-          path: .
-          format: cyclonedx-json
-          output-file: artifacts/${{ env.BINARY_NAME }}-macos-arm64.cyclonedx.json
-          upload-artifact: false
-          upload-release-assets: false
       - name: Import Apple signing assets
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 || secrets.APPLE_CERTIFICATE_BASE64 || secrets.MACOS_CERTIFICATE }}
@@ -104,9 +207,9 @@ jobs:
           MACOS_CODESIGN_IDENTITY_SECRET: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         shell: bash
         run: |
+          set -euo pipefail
           for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD; do
             if [[ -z "${!name:-}" ]]; then
               echo "::error::Missing required signing secret: $name"
@@ -147,7 +250,7 @@ jobs:
             echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
             echo "MACOS_CODESIGN_IDENTITY=$identity"
           } >> "$GITHUB_ENV"
-      - name: Codesign and notarize macOS asset
+      - name: Codesign and notarize final macOS archive
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -156,6 +259,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          set -euo pipefail
           trap 'security delete-keychain "$KEYCHAIN_PATH" || true' EXIT
           if [[ -z "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
             echo "::error::Missing required signing secret: MACOS_CODESIGN_IDENTITY"
@@ -164,7 +268,7 @@ jobs:
           codesign --force --timestamp --options runtime --entitlements entitlements.plist --sign "$MACOS_CODESIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" "dist/$BINARY_NAME"
           codesign --verify --strict --verbose=2 "dist/$BINARY_NAME"
           mkdir -p artifacts
-          ditto -c -k --keepParent "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
+          ditto --norsrc -c -k "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
           if [[ -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" && -f "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" ]]; then
             xcrun notarytool submit "artifacts/$BINARY_NAME-macos-arm64.zip" \
               --key "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" \
@@ -181,8 +285,34 @@ jobs:
             echo "::error::Missing notarization credentials. Configure APPLE_API_KEY_* secrets or APPLE_ID, APPLE_ID_PASSWORD, and APPLE_TEAM_ID."
             exit 1
           fi
-          xcrun stapler staple "artifacts/$BINARY_NAME-macos-arm64.zip" || \
-            echo "::notice::Notarization succeeded; zip stapling is not required for this CLI artifact."
+      - name: Verify exact notarized macOS archive
+        shell: bash
+        run: |
+          expected_version="${RELEASE_TAG#v}"
+          bash scripts/verify_macos_artifact.sh \
+            "artifacts/$BINARY_NAME-macos-arm64.zip" \
+            "$BINARY_NAME" \
+            "$expected_version"
+      - name: Smoke-test final macOS archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$smoke_dir"
+          file "$smoke_dir/$BINARY_NAME" | grep -Eq 'Mach-O 64-bit executable arm64'
+          expected_version="${RELEASE_TAG#v}"
+          [[ "$("$smoke_dir/$BINARY_NAME" --version)" == "$BINARY_NAME $expected_version" ]]
+          "$smoke_dir/$BINARY_NAME" --help >/dev/null
+          BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
+      - name: Generate final macOS archive SBOM
+        uses: anchore/sbom-action@v0.24.0
+        with:
+          path: artifacts/${{ env.BINARY_NAME }}-macos-arm64.zip
+          format: cyclonedx-json
+          output-file: artifacts/${{ env.BINARY_NAME }}-macos-arm64.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
@@ -190,15 +320,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish signed release
+    name: Publish verified release artifacts
     runs-on: ubuntu-24.04
-    needs: [linux, macos]
-    if: startsWith(github.ref_name, 'v')
+    needs: [verify, linux, macos]
     permissions:
       contents: write
       attestations: write
       artifact-metadata: write
       id-token: write
+    outputs:
+      formula_asset: ${{ steps.final_checksums.outputs.formula_asset }}
+      formula_sha256: ${{ steps.final_checksums.outputs.formula_sha256 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -210,62 +342,202 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
-      - name: Generate checksums
+      - name: Validate final release asset set
         shell: bash
         run: |
+          set -euo pipefail
+          expected=(
+            "$BINARY_NAME-linux-x86_64.tar.gz"
+            "$BINARY_NAME-linux-x86_64.cyclonedx.json"
+            "$BINARY_NAME-macos-arm64.zip"
+            "$BINARY_NAME-macos-arm64.cyclonedx.json"
+            "install-linux.sh"
+          )
+          mapfile -t actual < <(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort)
+          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | sort)
+          if [[ "${actual[*]}" != "${wanted[*]}" ]]; then
+            printf 'Expected assets:\n%s\n' "${wanted[*]}"
+            printf 'Actual assets:\n%s\n' "${actual[*]}"
+            exit 1
+          fi
+      - name: Generate and verify final checksums
+        id: final_checksums
+        shell: bash
+        run: |
+          set -euo pipefail
           cd release-assets
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%P\0' | \
             sort -z | xargs -0 sha256sum > SHA256SUMS
-      - name: Generate artifact provenance attestations
+          sha256sum -c SHA256SUMS
+          formula_asset="${BINARY_NAME}-macos-arm64.zip"
+          [[ -f "${formula_asset}" ]] || { echo "::error::Missing Homebrew release asset: ${formula_asset}"; exit 1; }
+          formula_sha256="$(sha256sum "${formula_asset}" | awk '{print $1}')"
+          [[ "${formula_sha256}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid Homebrew asset SHA-256"; exit 1; }
+          {
+            echo "formula_asset=${formula_asset}"
+            echo "formula_sha256=${formula_sha256}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Generate final artifact provenance attestations
         if: github.event.repository.private == false
         uses: actions/attest@v4
         with:
-          subject-path: release-assets/*
+          subject-checksums: release-assets/SHA256SUMS
       - name: Note skipped artifact attestations
         if: github.event.repository.private
-        run: echo "::notice::Artifact attestations are skipped while this repository is private. They will run for public release tags."
+        run: echo "::notice::Artifact attestations are skipped while this repository is private."
       - name: Validate Homebrew tap token
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
         shell: bash
         run: |
-          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
-            echo "::error::Missing HOMEBREW_TAP_TOKEN_2. Create a fine-grained token scoped to ${HOMEBREW_TAP_REPO} contents and pull requests."
+          set -euo pipefail
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::error::Missing HOMEBREW_TAP_TOKEN_2. Configure a fine-grained token for ${HOMEBREW_TAP_REPO} with Contents and Pull requests read/write access."
             exit 1
           fi
-      - name: Publish draft release with all assets
+          repo_info="$(gh api "repos/${HOMEBREW_TAP_REPO}" --jq '[.full_name, (.permissions.push // false), (.allow_auto_merge // false)] | @tsv')"
+          IFS=$'\t' read -r actual_repo can_push auto_merge <<< "${repo_info}"
+          if [[ "${actual_repo}" != "${HOMEBREW_TAP_REPO}" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN_2 resolved unexpected repository ${actual_repo}."
+            exit 1
+          fi
+          if [[ "${can_push}" != "true" ]]; then
+            echo "::error::HOMEBREW_TAP_TOKEN_2 cannot push release branches to ${HOMEBREW_TAP_REPO}."
+            exit 1
+          fi
+          if [[ "${auto_merge}" != "true" ]]; then
+            echo "::error::${HOMEBREW_TAP_REPO} must enable auto-merge before product releases are published."
+            exit 1
+          fi
+          gh pr list --repo "${HOMEBREW_TAP_REPO}" --state open --limit 1 >/dev/null
+      - name: Publish or resume verified draft release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "::error::Release $RELEASE_TAG already exists. Create a new tag instead of mutating release assets."
+          set -euo pipefail
+          local_assets="${RUNNER_TEMP}/local-release-assets.tsv"
+          remote_assets="${RUNNER_TEMP}/remote-release-assets.tsv"
+          remote_assets_tmp="${RUNNER_TEMP}/remote-release-assets.tmp"
+          : > "${local_assets}"
+          while IFS= read -r -d '' asset_path; do
+            asset_name="${asset_path#release-assets/}"
+            asset_digest="$(sha256sum "${asset_path}" | awk '{print $1}')"
+            [[ "${asset_digest}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid local digest for ${asset_name}"; exit 1; }
+            printf '%s\tsha256:%s\n' "${asset_name}" "${asset_digest}" >> "${local_assets}"
+          done < <(find release-assets -maxdepth 1 -type f -print0)
+          LC_ALL=C sort -o "${local_assets}" "${local_assets}"
+
+          verify_remote_assets() {
+            local attempt
+            for attempt in {1..24}; do
+              if gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100" \
+                --jq '.[] | [.name, (.digest // "")] | @tsv' > "${remote_assets_tmp}"; then
+                LC_ALL=C sort "${remote_assets_tmp}" > "${remote_assets}"
+                if cmp -s "${local_assets}" "${remote_assets}"; then
+                  return 0
+                fi
+              fi
+              echo "::notice::Waiting for exact remote asset digests (attempt ${attempt}/24)."
+              sleep 5
+            done
+            return 1
+          }
+
+          release_exists=false
+          if release_info="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,tagName --jq '[.databaseId, .tagName, .isDraft] | @tsv' 2>/dev/null)"; then
+            release_exists=true
+          else
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --generate-notes
+            release_info="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json databaseId,isDraft,tagName --jq '[.databaseId, .tagName, .isDraft] | @tsv')"
+          fi
+          IFS=$'\t' read -r release_id release_tag release_is_draft <<< "${release_info}"
+          [[ "${release_id}" =~ ^[0-9]+$ ]] || { echo "::error::Unable to resolve release ID"; exit 1; }
+          [[ "${release_tag}" == "${RELEASE_TAG}" ]] || { echo "::error::Release tag identity mismatch"; exit 1; }
+          [[ "${release_is_draft}" == "true" || "${release_is_draft}" == "false" ]] || { echo "::error::Invalid release draft state"; exit 1; }
+          tag_commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${RELEASE_TAG}" --jq '.sha')"
+          [[ "${tag_commit}" == "${GITHUB_SHA}" ]] || { echo "::error::Release tag target does not match the workflow commit"; exit 1; }
+
+          if [[ "${release_is_draft}" == "false" ]]; then
+            if verify_remote_assets; then
+              echo "Existing public release ${RELEASE_TAG} exactly matches the rebuilt verified assets; continuing without mutation."
+              exit 0
+            fi
+            echo "::error::Existing public release does not exactly match the rebuilt verified assets and must never be mutated."
             exit 1
           fi
-          gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag --title "$RELEASE_TAG" --generate-notes
-          gh release edit "$RELEASE_TAG" --draft=false
-      - name: Checkout Homebrew tap
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.HOMEBREW_TAP_REPO }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
-          path: homebrew-tap
-          persist-credentials: false
-      - name: Update Homebrew formula
+          if [[ "${release_exists}" == "true" ]]; then
+            echo "Resuming existing draft release ${RELEASE_TAG}."
+          fi
+
+          gh release upload "$RELEASE_TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          if ! verify_remote_assets; then
+            echo "::error::Remote release asset names and digests do not exactly match the verified local set."
+            echo "Expected assets:"
+            sed 's/^/  /' "${local_assets}"
+            echo "Remote assets:"
+            if [[ -f "${remote_assets}" ]]; then sed 's/^/  /' "${remote_assets}"; fi
+            exit 1
+          fi
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  homebrew:
+    name: Promote verified Homebrew formula
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      FORMULA_ASSET: ${{ needs.publish.outputs.formula_asset }}
+      FORMULA_SHA256: ${{ needs.publish.outputs.formula_sha256 }}
+    steps:
+      - name: Validate Homebrew tap token
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
         shell: bash
         run: |
           set -euo pipefail
-          asset="${BINARY_NAME}-macos-arm64.zip"
-          sha256="$(sha256sum "release-assets/${asset}" | awk '{print $1}')"
-          python3 homebrew-tap/scripts/update_formula.py \
-            --formula "homebrew-tap/Formula/${HOMEBREW_FORMULA}.rb" \
+          [[ -n "${GH_TOKEN:-}" ]] || { echo "::error::Missing HOMEBREW_TAP_TOKEN_2"; exit 1; }
+          tap_access="$(gh api "repos/${HOMEBREW_TAP_REPO}" --jq '[.full_name, (.permissions.push // false), (.allow_auto_merge // false)] | @tsv')"
+          [[ "${tap_access}" == "${HOMEBREW_TAP_REPO}"$'\ttrue\ttrue' ]] || {
+            echo "::error::The tap token needs push access and ${HOMEBREW_TAP_REPO} must have auto-merge enabled"
+            exit 1
+          }
+          gh pr list --repo "${HOMEBREW_TAP_REPO}" --state open --limit 1 >/dev/null
+      - name: Checkout Homebrew tap main
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.HOMEBREW_TAP_REPO }}
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
+          path: homebrew-tap
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Update Homebrew formula from verified asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${FORMULA_ASSET}" == "${BINARY_NAME}-macos-arm64.zip" ]] || { echo "::error::Unexpected Homebrew asset"; exit 1; }
+          [[ "${FORMULA_SHA256}" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Invalid Homebrew asset SHA-256"; exit 1; }
+          cd homebrew-tap
+          branch="release/${HOMEBREW_FORMULA}-${RELEASE_TAG}"
+          git checkout -B "${branch}" refs/remotes/origin/main
+          python3 scripts/update_formula.py \
+            --formula "Formula/${HOMEBREW_FORMULA}.rb" \
             --repo "${GITHUB_REPOSITORY}" \
             --version "${RELEASE_TAG}" \
-            --asset "${asset}" \
-            --sha256 "${sha256}" \
-            --binary "${BINARY_NAME}"
-          ruby -c "homebrew-tap/Formula/${HOMEBREW_FORMULA}.rb"
-      - name: Open Homebrew tap pull request
+            --asset "${FORMULA_ASSET}" \
+            --sha256 "${FORMULA_SHA256}" \
+            --binary "${BINARY_NAME}" \
+            --legacy-exceptions "config/legacy-dist-exceptions.json"
+          ruby -c "Formula/${HOMEBREW_FORMULA}.rb"
+      - name: Create or update Homebrew tap pull request
+        id: homebrew_pr
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
         shell: bash
@@ -273,24 +545,98 @@ jobs:
           set -euo pipefail
           cd homebrew-tap
           branch="release/${HOMEBREW_FORMULA}-${RELEASE_TAG}"
+          [[ "$(git branch --show-current)" == "${branch}" ]] || { echo "::error::Unexpected tap branch"; exit 1; }
+          remote_url="$(git remote get-url origin)"
+          [[ "${remote_url}" == "https://github.com/${HOMEBREW_TAP_REPO}" || "${remote_url}" == "https://github.com/${HOMEBREW_TAP_REPO}.git" ]] || {
+            echo "::error::Unexpected Homebrew tap remote: ${remote_url}"
+            exit 1
+          }
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "${branch}"
-          git add "Formula/${HOMEBREW_FORMULA}.rb"
+          git add "Formula/${HOMEBREW_FORMULA}.rb" "config/legacy-dist-exceptions.json"
           if git diff --cached --quiet; then
-            echo "No Homebrew formula changes."
+            echo "::notice::${HOMEBREW_FORMULA} already points at ${RELEASE_TAG}; no tap pull request is required."
+            echo "pr_number=" >> "${GITHUB_OUTPUT}"
             exit 0
           fi
           git commit -m "chore: update ${HOMEBREW_FORMULA} to ${RELEASE_TAG}"
-          gh auth setup-git -h github.com
-          git push --force-with-lease origin "${branch}"
-          if gh pr list --repo "${HOMEBREW_TAP_REPO}" --head "${branch}" --json number --jq '.[0].number // empty' | grep -q .; then
-            echo "Homebrew tap pull request already exists."
+          gh auth setup-git --hostname github.com
+          remote_sha="$(git ls-remote --heads origin "refs/heads/${branch}" | awk 'NR == 1 { print $1 }')"
+          if [[ -n "${remote_sha}" ]]; then
+            git push --force-with-lease="refs/heads/${branch}:${remote_sha}" origin "HEAD:refs/heads/${branch}"
           else
+            git push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          fi
+          pr_number="$(gh pr list \
+            --repo "${HOMEBREW_TAP_REPO}" \
+            --state open \
+            --base main \
+            --head "${branch}" \
+            --json number \
+            --jq '.[0].number // empty')"
+          if [[ -z "${pr_number}" ]]; then
             gh pr create \
               --repo "${HOMEBREW_TAP_REPO}" \
               --base main \
               --head "${branch}" \
               --title "chore: update ${HOMEBREW_FORMULA} to ${RELEASE_TAG}" \
-              --body "Updates ${HOMEBREW_FORMULA} to ${RELEASE_TAG} from ${GITHUB_REPOSITORY}."
+              --body "Updates ${HOMEBREW_FORMULA} to ${RELEASE_TAG} from ${GITHUB_REPOSITORY} using its verified macOS release asset." \
+              >/dev/null
+            pr_number="$(gh pr list \
+              --repo "${HOMEBREW_TAP_REPO}" \
+              --state open \
+              --base main \
+              --head "${branch}" \
+              --json number \
+              --jq '.[0].number // empty')"
           fi
+          [[ "${pr_number}" =~ ^[0-9]+$ ]] || { echo "::error::Unable to create or locate the Homebrew tap pull request"; exit 1; }
+          echo "pr_number=${pr_number}" >> "${GITHUB_OUTPUT}"
+      - name: Request Homebrew tap auto-merge after required checks
+        if: steps.homebrew_pr.outputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
+          PR_NUMBER: ${{ steps.homebrew_pr.outputs.pr_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::Invalid Homebrew tap pull request number"; exit 1; }
+          gh pr merge "${PR_NUMBER}" --repo "${HOMEBREW_TAP_REPO}" --auto --squash --delete-branch
+      - name: Wait for Homebrew formula merge
+        if: steps.homebrew_pr.outputs.pr_number != ''
+        timeout-minutes: 125
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
+          PR_NUMBER: ${{ steps.homebrew_pr.outputs.pr_number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]] || { echo "::error::Invalid Homebrew tap pull request number"; exit 1; }
+          deadline=$((SECONDS + 7200))
+          view_failures=0
+          while (( SECONDS < deadline )); do
+            if state="$(gh pr view "${PR_NUMBER}" --repo "${HOMEBREW_TAP_REPO}" --json state --jq '.state' 2>/dev/null)"; then
+              view_failures=0
+              case "${state}" in
+                MERGED)
+                  echo "Homebrew tap pull request #${PR_NUMBER} merged."
+                  exit 0
+                  ;;
+                CLOSED)
+                  echo "::error::Homebrew tap pull request #${PR_NUMBER} closed without merging."
+                  exit 1
+                  ;;
+                OPEN)
+                  ;;
+                *)
+                  echo "::warning::Unexpected Homebrew tap pull request state: ${state}"
+                  ;;
+              esac
+            else
+              view_failures=$((view_failures + 1))
+              echo "::warning::Unable to read Homebrew tap pull request state (attempt ${view_failures}); retrying."
+            fi
+            sleep 30
+          done
+          echo "::error::Timed out after 2 hours waiting for Homebrew tap pull request #${PR_NUMBER} to merge."
+          exit 1

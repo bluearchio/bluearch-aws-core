@@ -8,13 +8,13 @@ Thanks for helping improve `bluearch-aws-core`.
 python -m venv .venv
 . .venv/bin/activate
 pip install -U pip
-pip install -e . pytest httpx2
+pip install -e '.[test]'
 ```
 
 ## Run Locally
 
 ```bash
-bluearch-core start --host 127.0.0.1 --port 8094
+bluearch-aws-core start --host 127.0.0.1 --port 8094
 ```
 
 ## Test
