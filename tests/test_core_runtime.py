@@ -897,6 +897,26 @@ def test_resolver_accepts_only_the_pinned_workspace_development_shim(tmp_path, m
     assert cli._resolve_web_app_executable(spec) == str(local.resolve())
 
 
+def test_resolver_rejects_workspace_development_symlink_to_legacy_binary(tmp_path, monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    fake_module = tmp_path / "core" / "bluearch_core" / "cli.py"
+    fake_module.parent.mkdir(parents=True)
+    local_bin = tmp_path / ".local-bin"
+    local_bin.mkdir()
+    legacy = tmp_path / "bluearch"
+    legacy.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    legacy.chmod(0o755)
+    (local_bin / "bluearch-local").symlink_to(legacy)
+    monkeypatch.setattr(cli, "__file__", str(fake_module))
+    monkeypatch.setattr(cli.shutil, "which", lambda command: None)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == "bluearch")
+
+    assert cli._resolve_web_app_executable(spec) is None
+
+
 @pytest.mark.parametrize(
     ("spec_key", "custom_name"),
     [

@@ -302,7 +302,7 @@ def _process_cmdline(pid: int) -> str:
     try:
         import psutil
 
-        return " ".join(psutil.Process(pid).cmdline())
+        return shlex.join(psutil.Process(pid).cmdline())
     except Exception:
         try:
             proc = subprocess.run(
@@ -733,7 +733,7 @@ def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
     }
     development_command = spec.commands[1] if len(spec.commands) > 1 else ""
     local = local_candidates.get(development_command)
-    if local and local.is_file() and os.access(local, os.X_OK):
+    if local and not local.is_symlink() and local.is_file() and os.access(local, os.X_OK):
         return str(local.resolve())
 
     pinned = _pin_public_executable(shutil.which(public_command), public_command)
