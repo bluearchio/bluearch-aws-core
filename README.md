@@ -15,15 +15,28 @@ This repo is not a hosted auth service, analytics collector, commercial license 
 
 ## Install
 
+Installing a fully qualified formula automatically adds the tap and trusts only
+that formula. A separate `brew tap` or `brew trust` command is not needed for a
+first-time install. See [Homebrew's tap-trust documentation](https://docs.brew.sh/Tap-Trust).
+
 ```bash
-brew tap bluearchio/tap
-brew trust --formula bluearchio/tap/bluearch-aws-core
 brew install bluearchio/tap/bluearch-aws-core
 bluearch-aws-core start --daemon
 bluearch-aws-core status
 ```
 
-Formula-specific trust is required by Homebrew 6 and is intentionally narrower than trusting the entire tap.
+`brew tap bluearchio/tap` only downloads and registers the repository; it does
+not grant trust. Whole-tap trust is unnecessary.
+
+### Recovery for an existing tap
+
+If an existing or partially completed installation refuses to load Core, trust
+only the Core formula and retry:
+
+```bash
+brew trust --formula bluearchio/tap/bluearch-aws-core
+brew install bluearchio/tap/bluearch-aws-core
+```
 
 Linux:
 
