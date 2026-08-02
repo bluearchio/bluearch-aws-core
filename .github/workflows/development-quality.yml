@@ -51,7 +51,7 @@ jobs:
           cache: pip
       - name: Audit Python dependencies
         run: |
-          python -m pip install -U pip
+          python -m pip install -U pip "setuptools>=83"
           python -m pip install -e . pip-audit
           pip-audit --local --progress-spinner off
 

@@ -14,6 +14,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+DEVELOPMENT_QUALITY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "development-quality.yml"
 
 
 def _workflow() -> dict:
@@ -111,6 +112,25 @@ def test_release_build_includes_pinned_process_identity_runtime():
     assert re.search(r"(?m)^psutil==\d+\.\d+\.\d+$", requirements)
     assert "--include-package=psutil" in linux_build
     assert "--include-package=psutil" in macos_build
+
+
+def test_setuptools_security_floor_is_enforced_across_build_and_audit():
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    workflow = yaml.load(
+        DEVELOPMENT_QUALITY_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    audit = _step(workflow["jobs"]["dependency-audit"], "Audit Python dependencies")["run"]
+
+    assert 'requires = ["setuptools>=83", "wheel"]' in pyproject
+    assert 'python -m pip install -U pip "setuptools>=83"' in audit
+    for requirements_path in (
+        ROOT / "build-requirements.txt",
+        ROOT / "build-requirements-macos.txt",
+        ROOT / "requirements-release.txt",
+    ):
+        requirements = requirements_path.read_text(encoding="utf-8")
+        assert re.search(r"(?m)^setuptools==83\.0\.0$", requirements), requirements_path
 
 
 def test_release_validates_cross_repo_token_before_publication():
