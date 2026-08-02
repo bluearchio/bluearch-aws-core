@@ -42,7 +42,10 @@ ditto -x -k "$ZIP_PATH" "$VERIFY_DIR"
   exit 1
 }
 codesign --verify --deep --strict --verbose=2 "$VERIFY_DIR/$PUBLIC_BINARY_NAME"
-spctl --assess --type execute --verbose=4 "$VERIFY_DIR/$PUBLIC_BINARY_NAME"
+codesign -vvvv \
+  -R="notarized" \
+  --check-notarization \
+  "$VERIFY_DIR/$PUBLIC_BINARY_NAME"
 
 actual_version="$("$VERIFY_DIR/$PUBLIC_BINARY_NAME" --version)"
 expected_output="$PUBLIC_BINARY_NAME $EXPECTED_VERSION"
