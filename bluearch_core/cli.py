@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import signal
 import shutil
 import socket
@@ -46,6 +47,8 @@ DEFAULT_WEB_APP_START_TIMEOUT_SECONDS = 120.0
 WEB_APP_START_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_START_TIMEOUT_SECONDS"
 DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS = 20.0
 WEB_APP_STOP_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_STOP_TIMEOUT_SECONDS"
+PUBLIC_CORE_EXECUTABLE = "bluearch-aws-core"
+PUBLIC_CORE_EXECUTABLE_NAMES = frozenset({PUBLIC_CORE_EXECUTABLE, f"{PUBLIC_CORE_EXECUTABLE}.bin"})
 
 
 @app.callback(invoke_without_command=True)
@@ -54,7 +57,7 @@ def main(
     version: bool = typer.Option(False, "--version", help="Show version and exit."),
 ):
     if version:
-        console.print(f"bluearch-core {__version__}")
+        console.print(f"{PUBLIC_CORE_EXECUTABLE} {__version__}")
         raise typer.Exit()
     if ctx.invoked_subcommand is None:
         console.print(ctx.get_help())
@@ -89,19 +92,19 @@ def start(
     try:
         _stop_known_core_servers(port, host)
     except PermissionError as exc:
-        console.print("[red]bluearch-core could not update its local runtime files.[/red]")
+        console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} could not update its local runtime files.[/red]")
         console.print(f"[dim]{exc}[/dim]")
         console.print("[cyan]Fix permissions and retry:[/cyan] chown -R $(whoami) ~/.bluearch-core")
         raise typer.Exit(1) from exc
     if not _is_port_available(host, port):
         if _is_core_api_running(host, port):
-            console.print(f"[yellow]bluearch-core is already responding on http://{host}:{port}.[/yellow]")
+            console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is already responding on http://{host}:{port}.[/yellow]")
             console.print("[dim]No restart was performed because the listener PID could not be resolved.[/dim]")
             if daemon:
                 results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
                 _print_web_app_summary(results)
             return
-        console.print(f"[red]Port {port} is already in use by a non-bluearch-core process.[/red]")
+        console.print(f"[red]Port {port} is already in use by a non-{PUBLIC_CORE_EXECUTABLE} process.[/red]")
         console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
         raise typer.Exit(1)
     ensure_service_token()
@@ -113,7 +116,7 @@ def start(
             process = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
         PATHS.pid_path.write_text(str(process.pid), encoding="utf-8")
         _wait_for_daemon(process, host, port, log_path)
-        console.print(f"[green]bluearch-core:[/green] http://{host}:{port} (pid {process.pid})")
+        console.print(f"[green]{PUBLIC_CORE_EXECUTABLE}:[/green] http://{host}:{port} (pid {process.pid})")
         results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
         _print_web_app_summary(results)
         return
@@ -151,22 +154,25 @@ def stop(
     web_failures = _stop_web_apps(selection=web_apps)
     stopped = _stop_known_core_servers(port, host)
     if stopped:
-        console.print("[green]Stopped bluearch-core.[/green]")
+        console.print(f"[green]Stopped {PUBLIC_CORE_EXECUTABLE}.[/green]")
         if web_failures:
             raise typer.Exit(1)
         return
 
     if not _listener_pids(port):
-        console.print("[yellow]bluearch-core is not running.[/yellow]")
+        console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
         PATHS.pid_path.unlink(missing_ok=True)
         if web_failures:
             raise typer.Exit(1)
         return
 
     if _is_core_api_running(host, port):
-        console.print(f"[yellow]bluearch-core is responding on port {port}, but no process ID could be stopped.[/yellow]")
+        console.print(
+            f"[yellow]{PUBLIC_CORE_EXECUTABLE} is responding on port {port}, "
+            "but no verified public process ID could be stopped.[/yellow]"
+        )
     else:
-        console.print(f"[red]Port {port} is in use by a non-bluearch-core process.[/red]")
+        console.print(f"[red]Port {port} is in use by a non-{PUBLIC_CORE_EXECUTABLE} process.[/red]")
     console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
     raise typer.Exit(1)
 
@@ -187,9 +193,8 @@ def status(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
 
 
 def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
-    """Stop existing bluearch-core processes before starting a replacement."""
+    """Stop only processes whose command line identifies this public Core."""
     listener_pids = _listener_pids(target_port)
-    core_api_running = _is_core_api_running(host, target_port)
     pids = set(listener_pids)
     pid = _read_pid()
     if pid:
@@ -199,13 +204,15 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
     for pid in sorted(pids):
         if pid == os.getpid() or not _is_pid_running(pid):
             continue
-        is_listener = pid in listener_pids
-        if _is_bluearch_core_process(pid) or (is_listener and core_api_running):
+        if _is_bluearch_core_process(pid):
             _terminate_process(pid)
             stopped.append(pid)
 
     if stopped:
-        console.print(f"[yellow]Stopped existing bluearch-core process(es): {', '.join(map(str, stopped))}[/yellow]")
+        console.print(
+            f"[yellow]Stopped existing {PUBLIC_CORE_EXECUTABLE} process(es): "
+            f"{', '.join(map(str, stopped))}[/yellow]"
+        )
 
     if not _is_pid_running(_read_pid()):
         PATHS.pid_path.unlink(missing_ok=True)
@@ -259,16 +266,35 @@ def _listener_pids(port: int) -> set[int]:
 
 
 def _is_bluearch_core_process(pid: int) -> bool:
-    cmdline = _process_cmdline(pid).lower()
+    """Return true only for the public packaged command or known source entry points."""
+    raw_cmdline = _process_cmdline(pid)
+    try:
+        tokens = shlex.split(raw_cmdline)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+
+    executable_name = Path(tokens[0]).name
+    arguments = tokens[1:]
+    if executable_name in PUBLIC_CORE_EXECUTABLE_NAMES:
+        return any(argument in {"start", "run-server"} for argument in arguments)
+
+    if not _is_python_executable_name(executable_name):
+        return False
+    if _contains_module_invocation(arguments, "bluearch_core.cli"):
+        return any(argument in {"start", "run-server"} for argument in arguments)
+    return _contains_module_invocation(arguments, "uvicorn") and "bluearch_core.app:app" in arguments
+
+
+def _is_python_executable_name(name: str) -> bool:
+    return bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name))
+
+
+def _contains_module_invocation(arguments: list[str], module: str) -> bool:
     return any(
-        marker in cmdline
-        for marker in (
-            "bluearch_core.app:app",
-            "bluearch_core.cli",
-            "bluearch-core run-server",
-            "bluearch-core.bin run-server",
-            "bluearch-core start",
-        )
+        arguments[index : index + 2] == ["-m", module]
+        for index in range(max(0, len(arguments) - 1))
     )
 
 
@@ -311,7 +337,7 @@ def _wait_for_daemon(process: subprocess.Popen, host: str, port: int, log_path: 
     while time.monotonic() < deadline:
         if process.poll() is not None:
             PATHS.pid_path.unlink(missing_ok=True)
-            console.print(f"[red]bluearch-core exited before it became ready. See logs: {log_path}[/red]")
+            console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} exited before it became ready. See logs: {log_path}[/red]")
             raise typer.Exit(1)
         try:
             response = requests.get(url, timeout=0.2)
@@ -323,7 +349,7 @@ def _wait_for_daemon(process: subprocess.Popen, host: str, port: int, log_path: 
 
     _terminate_process(process.pid)
     PATHS.pid_path.unlink(missing_ok=True)
-    console.print(f"[red]bluearch-core did not become ready on {url}. See logs: {log_path}[/red]")
+    console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} did not become ready on {url}. See logs: {log_path}[/red]")
     raise typer.Exit(1)
 
 
@@ -361,13 +387,13 @@ def _daemon_server_command(host: str, port: int) -> list[str]:
 
 
 def _is_packaged_runtime() -> bool:
+    executable_name = Path(sys.executable).name
+    if executable_name not in PUBLIC_CORE_EXECUTABLE_NAMES:
+        return False
     if getattr(sys, "frozen", False):
         return True
     main_module = sys.modules.get("__main__")
-    if getattr(main_module, "__compiled__", None) is not None:
-        return True
-    executable_name = Path(sys.executable).name
-    return executable_name.startswith("bluearch-core")
+    return getattr(main_module, "__compiled__", None) is not None or executable_name in PUBLIC_CORE_EXECUTABLE_NAMES
 
 
 def _prepare_local_development_aliases() -> None:
@@ -429,6 +455,7 @@ WEB_APP_SPECS = (
         "BLUEARCH_CORE_BLUEARCH_CMD",
         ("bluearch-aws-ops", "bluearch-local"),
         8095,
+        "brew trust --formula bluearchio/tap/bluearch-aws-ops && "
         "brew install bluearchio/tap/bluearch-aws-ops",
         "pipx install -e ../bluearch-aws-ops",
         MINIMUM_PRODUCT_VERSIONS.get("bluearch", "0.0.0"),
@@ -440,6 +467,7 @@ WEB_APP_SPECS = (
         "BLUEARCH_CORE_TAG_MANAGER_CMD",
         ("bluearch-aws-tags", "tag-manager-local"),
         8096,
+        "brew trust --formula bluearchio/tap/bluearch-aws-tags && "
         "brew install bluearchio/tap/bluearch-aws-tags",
         "pipx install -e ../bluearch-aws-tags",
         MINIMUM_PRODUCT_VERSIONS.get("tag-manager", "0.0.0"),
@@ -451,14 +479,12 @@ WEB_APP_SPECS = (
         "BLUEARCH_CORE_GOVERNANCE_CMD",
         ("bluearch-aws-governance", "cloud-governance-local"),
         8097,
+        "brew trust --formula bluearchio/tap/bluearch-aws-governance && "
         "brew install bluearchio/tap/bluearch-aws-governance",
         "pipx install -e ../bluearch-aws-governance",
         MINIMUM_PRODUCT_VERSIONS.get("governance-hub", "0.0.0"),
     ),
 )
-
-LEGACY_PRODUCT_EXECUTABLE_NAMES = frozenset({"bluearch", "tag-manager", "cloud-governance"})
-
 
 SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b")
 COMMIT_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
@@ -690,16 +716,14 @@ def _selected_web_apps(selection: str) -> list[WebAppSpec]:
 
 
 def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
+    public_command = spec.commands[0]
     explicit = os.environ.get(spec.env_var)
     if explicit:
-        path = Path(explicit).expanduser()
-        if _is_legacy_product_executable(path):
+        explicit_path = Path(explicit).expanduser()
+        if explicit_path.name != public_command:
             return None
-        if path.exists() and os.access(path, os.X_OK):
-            return str(path)
-        resolved = shutil.which(explicit)
-        if resolved and not _is_legacy_product_executable(resolved):
-            return resolved
+        candidate = explicit_path if explicit_path.is_absolute() else shutil.which(explicit)
+        return _pin_public_executable(candidate, public_command)
 
     workspace_root = Path(__file__).resolve().parents[2]
     local_candidates = {
@@ -707,24 +731,31 @@ def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
         "tag-manager-local": workspace_root / ".local-bin" / "tag-manager-local",
         "cloud-governance-local": workspace_root / ".local-bin" / "cloud-governance-local",
     }
-    for command in spec.commands:
-        local = local_candidates.get(command)
-        if local and local.exists() and os.access(local, os.X_OK):
-            return str(local)
-        resolved = shutil.which(command)
-        if resolved:
-            return resolved
+    development_command = spec.commands[1] if len(spec.commands) > 1 else ""
+    local = local_candidates.get(development_command)
+    if local and local.is_file() and os.access(local, os.X_OK):
+        return str(local.resolve())
+
+    pinned = _pin_public_executable(shutil.which(public_command), public_command)
+    if pinned:
+        return pinned
     return None
 
 
-def _is_legacy_product_executable(executable: str | Path) -> bool:
+def _pin_public_executable(executable: str | Path | None, public_command: str) -> str | None:
+    """Validate both invoked and canonical names, then return the immutable target path."""
+    if not executable:
+        return None
     path = Path(executable).expanduser()
-    names = {path.name}
+    if path.name != public_command or not path.is_file() or not os.access(path, os.X_OK):
+        return None
     try:
-        names.add(path.resolve().name)
+        target = path.resolve(strict=True)
     except OSError:
-        pass
-    return bool(names & LEGACY_PRODUCT_EXECUTABLE_NAMES)
+        return None
+    if target.name != public_command or not target.is_file() or not os.access(target, os.X_OK):
+        return None
+    return str(target)
 
 
 def _check_web_app_version(spec: WebAppSpec, executable: str) -> WebAppVersionCheck:

@@ -186,17 +186,42 @@ def test_daemon_server_command_uses_internal_entrypoint_for_packaged_runtime(mon
 
     from bluearch_core import cli
 
-    monkeypatch.setattr(cli.sys, "executable", "/tmp/bluearch-core.bin")
+    monkeypatch.setattr(cli.sys, "executable", "/tmp/bluearch-aws-core.bin")
     monkeypatch.setattr(cli.sys, "frozen", False, raising=False)
 
     assert cli._daemon_server_command("127.0.0.1", 8099) == [
-        "/tmp/bluearch-core.bin",
+        "/tmp/bluearch-aws-core.bin",
         "run-server",
         "--host",
         "127.0.0.1",
         "--port",
         "8099",
     ]
+
+
+def test_legacy_core_executable_is_not_treated_as_public_packaged_runtime(monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli.sys, "executable", "/tmp/bluearch-core.bin")
+    monkeypatch.setattr(cli.sys, "frozen", True, raising=False)
+
+    assert cli._is_packaged_runtime() is False
+
+
+def test_version_output_uses_public_core_command():
+    _clear_core_modules()
+
+    from typer.testing import CliRunner
+
+    from bluearch_core import cli
+
+    result = CliRunner().invoke(cli.app, ["--version"])
+
+    assert result.exit_code == 0
+    assert result.output.startswith("bluearch-aws-core ")
+    assert "bluearch-core " not in result.output
 
 
 def test_daemon_server_command_uses_uvicorn_for_python_runtime(monkeypatch):
@@ -509,7 +534,7 @@ def test_core_start_cleanup_leaves_unrelated_listener(tmp_path, monkeypatch):
     assert stopped == []
 
 
-def test_core_start_cleanup_stops_health_checked_listener(tmp_path, monkeypatch):
+def test_core_start_cleanup_never_stops_unknown_health_checked_listener(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
@@ -534,7 +559,7 @@ def test_core_start_cleanup_stops_health_checked_listener(tmp_path, monkeypatch)
 
     cli._stop_known_core_servers(8094)
 
-    assert stopped == [777]
+    assert stopped == []
 
 
 def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
@@ -545,8 +570,47 @@ def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
     monkeypatch.setattr(
         cli,
         "_process_cmdline",
-        lambda pid: "/tmp/.bluearch-core/bin/bluearch-core.bin run-server --host 127.0.0.1 --port 19094",
+        lambda pid: "/tmp/.bluearch-core/bin/bluearch-aws-core.bin run-server --host 127.0.0.1 --port 19094",
     )
+
+    assert cli._is_bluearch_core_process(54310) is True
+
+
+@pytest.mark.parametrize(
+    "cmdline",
+    [
+        "/opt/homebrew/bin/bluearch-core start --daemon",
+        "/tmp/.bluearch-core/bin/bluearch-core.bin run-server --port 8094",
+        "/tmp/bluearch-aws-core-helper run-server --port 8094",
+        "/usr/bin/python -m unrelated bluearch_core.app:app",
+        "/usr/bin/uvicorn bluearch_core.app:app",
+        "/bin/sh -c 'bluearch-aws-core run-server'",
+    ],
+)
+def test_core_process_detection_rejects_legacy_wrapped_and_unrelated_commands(monkeypatch, cmdline):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli, "_process_cmdline", lambda pid: cmdline)
+
+    assert cli._is_bluearch_core_process(54310) is False
+
+
+@pytest.mark.parametrize(
+    "cmdline",
+    [
+        "/opt/homebrew/bin/bluearch-aws-core start --daemon",
+        "/usr/bin/python3 -m bluearch_core.cli start --daemon",
+        "/usr/bin/python3.11 -m uvicorn bluearch_core.app:app --port 8094",
+    ],
+)
+def test_core_process_detection_accepts_public_and_known_source_commands(monkeypatch, cmdline):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli, "_process_cmdline", lambda pid: cmdline)
 
     assert cli._is_bluearch_core_process(54310) is True
 
@@ -573,21 +637,24 @@ def test_core_start_web_app_selection_accepts_public_product_aliases(tmp_path, m
         ("governance-hub", "bluearch-aws-governance"),
     ],
 )
-def test_resolver_uses_only_public_product_commands(monkeypatch, spec_key, public_command):
+def test_resolver_uses_only_public_product_commands(tmp_path, monkeypatch, spec_key, public_command):
     _clear_core_modules()
 
     from bluearch_core import cli
 
     looked_up = []
+    public_executable = tmp_path / public_command
+    public_executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    public_executable.chmod(0o755)
 
     def fake_which(command):
         looked_up.append(command)
-        return f"/opt/homebrew/bin/{command}" if command == public_command else None
+        return str(public_executable) if command == public_command else None
 
     monkeypatch.setattr(cli.shutil, "which", fake_which)
     spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
 
-    assert cli._resolve_web_app_executable(spec) == f"/opt/homebrew/bin/{public_command}"
+    assert cli._resolve_web_app_executable(spec) == str(public_executable.resolve())
     assert not {"bluearch", "tag-manager", "cloud-governance"} & set(looked_up)
 
 
@@ -753,30 +820,119 @@ def test_core_start_web_apps_rejects_legacy_executable_overrides(
 
 
 @pytest.mark.parametrize(
-    ("spec_key", "executable_name"),
+    ("spec_key", "public_command"),
     [
         ("bluearch", "bluearch-aws-ops"),
         ("tag-manager", "bluearch-aws-tags"),
         ("governance-hub", "bluearch-aws-governance"),
-        ("bluearch", "custom-ops-launcher"),
-        ("tag-manager", "custom-tags-launcher"),
-        ("governance-hub", "custom-governance-launcher"),
     ],
 )
-def test_resolver_accepts_public_and_custom_nonlegacy_executable_overrides(
-    tmp_path, monkeypatch, spec_key, executable_name
+def test_resolver_accepts_only_exact_public_executable_overrides(
+    tmp_path, monkeypatch, spec_key, public_command
 ):
     _clear_core_modules()
 
     from bluearch_core import cli
 
-    executable = tmp_path / executable_name
+    executable = tmp_path / public_command
     executable.write_text("#!/bin/sh\nexit 0\n")
     executable.chmod(0o755)
     spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
     monkeypatch.setenv(spec.env_var, str(executable))
 
-    assert cli._resolve_web_app_executable(spec) == str(executable)
+    assert cli._resolve_web_app_executable(spec) == str(executable.resolve())
+
+
+def test_resolver_pins_bare_public_override_from_path(tmp_path, monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    executable = tmp_path / "bluearch-aws-tags"
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o755)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == "tag-manager")
+    monkeypatch.setenv(spec.env_var, "bluearch-aws-tags")
+    monkeypatch.setattr(cli.shutil, "which", lambda command: str(executable))
+
+    assert cli._resolve_web_app_executable(spec) == str(executable.resolve())
+
+
+def test_resolver_pins_public_symlink_to_exact_public_target(tmp_path, monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    target_dir = tmp_path / "cellar"
+    link_dir = tmp_path / "bin"
+    target_dir.mkdir()
+    link_dir.mkdir()
+    target = target_dir / "bluearch-aws-governance"
+    target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    target.chmod(0o755)
+    link = link_dir / "bluearch-aws-governance"
+    link.symlink_to(target)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == "governance-hub")
+    monkeypatch.setenv(spec.env_var, str(link))
+
+    assert cli._resolve_web_app_executable(spec) == str(target.resolve())
+
+
+def test_resolver_accepts_only_the_pinned_workspace_development_shim(tmp_path, monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    fake_module = tmp_path / "core" / "bluearch_core" / "cli.py"
+    fake_module.parent.mkdir(parents=True)
+    local_bin = tmp_path / ".local-bin"
+    local_bin.mkdir()
+    local = local_bin / "bluearch-local"
+    local.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    local.chmod(0o755)
+    monkeypatch.setattr(cli, "__file__", str(fake_module))
+    monkeypatch.setattr(cli.shutil, "which", lambda command: None)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == "bluearch")
+
+    assert cli._resolve_web_app_executable(spec) == str(local.resolve())
+
+
+@pytest.mark.parametrize(
+    ("spec_key", "custom_name"),
+    [
+        ("bluearch", "custom-ops-launcher"),
+        ("tag-manager", "custom-tags-launcher"),
+        ("governance-hub", "custom-governance-launcher"),
+    ],
+)
+def test_resolver_rejects_arbitrary_executable_overrides(tmp_path, monkeypatch, spec_key, custom_name):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    executable = tmp_path / custom_name
+    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    executable.chmod(0o755)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == spec_key)
+    monkeypatch.setenv(spec.env_var, str(executable))
+
+    assert cli._resolve_web_app_executable(spec) is None
+
+
+def test_resolver_rejects_public_named_symlink_to_nonpublic_target(tmp_path, monkeypatch):
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    legacy_target = tmp_path / "bluearch"
+    legacy_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    legacy_target.chmod(0o755)
+    public_link = tmp_path / "bluearch-aws-ops"
+    public_link.symlink_to(legacy_target)
+    spec = next(item for item in cli.WEB_APP_SPECS if item.key == "bluearch")
+    monkeypatch.setenv(spec.env_var, str(public_link))
+
+    assert cli._resolve_web_app_executable(spec) is None
 
 
 def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
@@ -828,7 +984,10 @@ def test_core_start_web_apps_reports_missing_products(tmp_path, monkeypatch):
     results = cli._start_web_apps(selection="all", host="127.0.0.1")
 
     assert [result.status for result in results] == ["missing", "missing", "missing"]
-    assert results[0].spec.install_command == "brew install bluearchio/tap/bluearch-aws-ops"
+    assert results[0].spec.install_command == (
+        "brew trust --formula bluearchio/tap/bluearch-aws-ops && "
+        "brew install bluearchio/tap/bluearch-aws-ops"
+    )
 
 
 def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
