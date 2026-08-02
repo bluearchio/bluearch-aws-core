@@ -496,13 +496,16 @@ def test_core_start_cleanup_stops_known_core_processes(tmp_path, monkeypatch):
     stopped = []
 
     monkeypatch.setattr(cli, "_listener_pids", lambda port: {456})
-    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: False)
-    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: pid in {123, 456})
-    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: bool(pid in running) if pid is not None else False)
+    monkeypatch.setattr(
+        cli,
+        "_public_core_snapshot",
+        lambda pid: _fake_core_snapshot(cli, pid) if pid in running else None,
+    )
 
-    def fake_terminate(pid):
-        stopped.append(pid)
-        running.discard(pid)
+    def fake_terminate(snapshot):
+        stopped.append(snapshot.pid)
+        running.discard(snapshot.pid)
+        return True
 
     monkeypatch.setattr(cli, "_terminate_process", fake_terminate)
 
@@ -524,10 +527,8 @@ def test_core_start_cleanup_leaves_unrelated_listener(tmp_path, monkeypatch):
     stopped = []
 
     monkeypatch.setattr(cli, "_listener_pids", lambda port: {999})
-    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: False)
-    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: False)
-    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: pid == 999)
-    monkeypatch.setattr(cli, "_terminate_process", lambda pid: stopped.append(pid))
+    monkeypatch.setattr(cli, "_public_core_snapshot", lambda pid: None)
+    monkeypatch.setattr(cli, "_terminate_process", lambda snapshot: stopped.append(snapshot.pid))
 
     cli._stop_known_core_servers(8094)
 
@@ -547,13 +548,12 @@ def test_core_start_cleanup_never_stops_unknown_health_checked_listener(tmp_path
     stopped = []
 
     monkeypatch.setattr(cli, "_listener_pids", lambda port: {777})
-    monkeypatch.setattr(cli, "_is_core_api_running", lambda host, port: True)
-    monkeypatch.setattr(cli, "_is_bluearch_core_process", lambda pid: False)
-    monkeypatch.setattr(cli, "_is_pid_running", lambda pid: bool(pid in running) if pid is not None else False)
+    monkeypatch.setattr(cli, "_public_core_snapshot", lambda pid: None)
 
-    def fake_terminate(pid):
-        stopped.append(pid)
-        running.discard(pid)
+    def fake_terminate(snapshot):
+        stopped.append(snapshot.pid)
+        running.discard(snapshot.pid)
+        return True
 
     monkeypatch.setattr(cli, "_terminate_process", fake_terminate)
 
@@ -562,57 +562,154 @@ def test_core_start_cleanup_never_stops_unknown_health_checked_listener(tmp_path
     assert stopped == []
 
 
+def test_start_fails_closed_on_legacy_health_compatible_listener(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+
+    from typer.testing import CliRunner
+    from bluearch_core import cli
+
+    web_starts = []
+    monkeypatch.setattr(cli, "configure_tls_ca_bundle", lambda: None)
+    monkeypatch.setattr(cli, "_stop_known_core_servers", lambda port, host: [])
+    monkeypatch.setattr(cli, "_is_port_available", lambda host, port: False)
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {777})
+    monkeypatch.setattr(
+        cli,
+        "_start_web_apps",
+        lambda **kwargs: web_starts.append(kwargs),
+    )
+
+    result = CliRunner().invoke(cli.app, ["start", "--daemon"])
+
+    assert result.exit_code == 1
+    assert "not verified as" in result.output
+    assert "bluearch-aws-core" in result.output
+    assert web_starts == []
+
+
+def test_status_does_not_query_or_report_unverified_listener(monkeypatch):
+    _clear_core_modules()
+    from typer.testing import CliRunner
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli, "_verified_public_core_listeners", lambda port: [])
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {777})
+    monkeypatch.setattr(
+        cli.requests,
+        "get",
+        lambda *args, **kwargs: pytest.fail("unverified listeners must never be queried for status"),
+    )
+
+    result = CliRunner().invoke(cli.app, ["status"])
+
+    assert result.exit_code == 0
+    assert "Process: stopped" in result.output
+    assert "API: unverified listener (not queried)" in result.output
+
+
+def _fake_core_snapshot(cli, pid=54310, argv=None, exe=None, create_time=100.0, process=None):
+    argv = tuple(argv or ("/opt/homebrew/bin/bluearch-aws-core", "run-server"))
+    exe = exe or argv[0]
+    return cli.ProcessSnapshot(
+        pid=pid,
+        create_time=create_time,
+        argv=argv,
+        exe=exe,
+        process=process or object(),
+    )
+
+
 def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
     _clear_core_modules()
 
     from bluearch_core import cli
 
-    monkeypatch.setattr(
+    snapshot = _fake_core_snapshot(
         cli,
-        "_process_cmdline",
-        lambda pid: "/tmp/.bluearch-core/bin/bluearch-aws-core.bin run-server --host 127.0.0.1 --port 19094",
+        argv=(
+            "/tmp/.bluearch-core/bin/bluearch-aws-core.bin",
+            "run-server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "19094",
+        ),
     )
 
-    assert cli._is_bluearch_core_process(54310) is True
+    assert cli._is_bluearch_core_snapshot(snapshot) is True
 
 
 @pytest.mark.parametrize(
-    "cmdline",
+    ("argv", "exe"),
     [
-        "/opt/homebrew/bin/bluearch-core start --daemon",
-        "/tmp/.bluearch-core/bin/bluearch-core.bin run-server --port 8094",
-        "/tmp/bluearch-aws-core-helper run-server --port 8094",
-        "/usr/bin/python -m unrelated bluearch_core.app:app",
-        "/usr/bin/uvicorn bluearch_core.app:app",
-        "/bin/sh -c 'bluearch-aws-core run-server'",
+        (("/opt/homebrew/bin/bluearch-core", "start", "--daemon"), "/opt/homebrew/bin/bluearch-core"),
+        (("/tmp/.bluearch-core/bin/bluearch-core.bin", "run-server", "--port", "8094"), "/tmp/.bluearch-core/bin/bluearch-core.bin"),
+        (("/tmp/bluearch-aws-core-helper", "run-server", "--port", "8094"), "/tmp/bluearch-aws-core-helper"),
+        (("/usr/bin/python", "-m", "unrelated", "bluearch_core.app:app"), "/usr/bin/python"),
+        (("/usr/bin/python", "-m", "unrelated", "-m", "bluearch_core.cli", "start"), "/usr/bin/python"),
+        (("/usr/bin/uvicorn", "bluearch_core.app:app"), "/usr/bin/python3"),
+        (("/bin/sh", "-c", "bluearch-aws-core run-server"), "/bin/sh"),
+        (("/opt/homebrew/bin/bluearch-aws-core", "run-server"), "/opt/homebrew/bin/bluearch-core"),
     ],
 )
-def test_core_process_detection_rejects_legacy_wrapped_and_unrelated_commands(monkeypatch, cmdline):
+def test_core_process_detection_rejects_legacy_wrapped_and_unrelated_commands(monkeypatch, argv, exe):
     _clear_core_modules()
 
     from bluearch_core import cli
 
-    monkeypatch.setattr(cli, "_process_cmdline", lambda pid: cmdline)
-
-    assert cli._is_bluearch_core_process(54310) is False
+    assert cli._is_bluearch_core_snapshot(_fake_core_snapshot(cli, argv=argv, exe=exe)) is False
 
 
 @pytest.mark.parametrize(
-    "cmdline",
+    ("argv", "exe"),
     [
-        "/opt/homebrew/bin/bluearch-aws-core start --daemon",
-        "/usr/bin/python3 -m bluearch_core.cli start --daemon",
-        "/usr/bin/python3.11 -m uvicorn bluearch_core.app:app --port 8094",
+        (("/opt/homebrew/bin/bluearch-aws-core", "start", "--daemon"), "/opt/homebrew/bin/bluearch-aws-core"),
+        (("/usr/bin/python3", "-m", "bluearch_core.cli", "start", "--daemon"), "/usr/bin/python3"),
+        (("/usr/bin/python3.11", "-m", "uvicorn", "bluearch_core.app:app", "--port", "8094"), "/Library/Frameworks/Python"),
     ],
 )
-def test_core_process_detection_accepts_public_and_known_source_commands(monkeypatch, cmdline):
+def test_core_process_detection_accepts_public_and_known_source_commands(monkeypatch, argv, exe):
     _clear_core_modules()
 
     from bluearch_core import cli
 
-    monkeypatch.setattr(cli, "_process_cmdline", lambda pid: cmdline)
+    assert cli._is_bluearch_core_snapshot(_fake_core_snapshot(cli, argv=argv, exe=exe)) is True
 
-    assert cli._is_bluearch_core_process(54310) is True
+
+def test_process_snapshot_revalidation_rejects_pid_reuse(monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    original = _fake_core_snapshot(cli, create_time=100.0)
+    reused = _fake_core_snapshot(cli, create_time=101.0)
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: reused)
+
+    assert cli._revalidate_public_core_snapshot(original) is None
+
+
+def test_process_termination_revalidates_before_kill(monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    class FakeProcess:
+        def __init__(self):
+            self.signals = []
+
+        def send_signal(self, value):
+            self.signals.append(value)
+
+        def wait(self, timeout):
+            raise cli.psutil.TimeoutExpired(timeout)
+
+    process = FakeProcess()
+    original = _fake_core_snapshot(cli, process=process)
+    calls = iter([original, None])
+    monkeypatch.setattr(cli, "_revalidate_public_core_snapshot", lambda snapshot: next(calls))
+
+    assert cli._terminate_process(original) is False
+    assert process.signals == [cli.signal.SIGTERM]
 
 
 def test_core_start_web_app_selection_accepts_public_product_aliases(tmp_path, monkeypatch):
@@ -671,11 +768,11 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
     monkeypatch.setenv(cli.WEB_APP_START_TIMEOUT_ENV, "30")
 
     def fake_resolve(spec):
-        return f"/bin/{spec.commands[0]}"
+        return f"/bin/{spec.command}"
 
     class Result:
         returncode = 0
-        stdout = "abcdef1\n"
+        stdout = ""
         stderr = ""
 
     def fake_run(cmd, check=False, capture_output=False, text=False, env=None, timeout=None):
@@ -684,7 +781,9 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
             assert text is True
             assert timeout == 20
             assert env["BLUEARCH_CORE_VERSION_PROBE"] == "1"
-            return Result()
+            result = Result()
+            result.stdout = f"{Path(cmd[0]).name} {next(spec.minimum_version for spec in cli.WEB_APP_SPECS if spec.command == Path(cmd[0]).name)}\n"
+            return result
         commands.append(cmd)
         assert capture_output is True
         assert text is True
@@ -695,7 +794,7 @@ def test_core_start_web_apps_invokes_product_daemons(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda spec, host: (True, ""))
 
     results = cli._start_web_apps(selection="all", host="127.0.0.1", core_url="http://127.0.0.1:19194")
 
@@ -760,18 +859,19 @@ def test_core_start_web_apps_never_executes_closed_source_path_shims(tmp_path, m
         shim.chmod(0o755)
 
     for command in ("bluearch-aws-ops", "bluearch-aws-tags", "bluearch-aws-governance"):
+        version = next(spec.minimum_version for spec in cli.WEB_APP_SPECS if spec.command == command)
         shim = public_bin / command
         shim.write_text(
             "#!/bin/sh\n"
             "if [ \"$1\" = \"--version\" ]; then\n"
-            "  printf '0.0.0\\n'\n"
+            f"  printf '{command} {version}\\n'\n"
             "fi\n"
             "exit 0\n"
         )
         shim.chmod(0o755)
 
     monkeypatch.setenv("PATH", f"{legacy_bin}{os.pathsep}{public_bin}")
-    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda spec, host: (True, ""))
 
     results = cli._start_web_apps(selection="all", host="127.0.0.1")
 
@@ -813,7 +913,7 @@ def test_core_start_web_apps_rejects_legacy_executable_overrides(
     override = legacy_command if override_kind == "bare-name" else str(legacy_executable)
     monkeypatch.setenv(spec.env_var, override)
 
-    results = cli._start_web_apps(selection=spec.commands[0], host="127.0.0.1")
+    results = cli._start_web_apps(selection=spec.command, host="127.0.0.1")
 
     assert [result.status for result in results] == ["missing"]
     assert not sentinel.exists()
@@ -878,7 +978,7 @@ def test_resolver_pins_public_symlink_to_exact_public_target(tmp_path, monkeypat
     assert cli._resolve_web_app_executable(spec) == str(target.resolve())
 
 
-def test_resolver_accepts_only_the_pinned_workspace_development_shim(tmp_path, monkeypatch):
+def test_resolver_rejects_workspace_development_shim(tmp_path, monkeypatch):
     _clear_core_modules()
 
     from bluearch_core import cli
@@ -894,7 +994,7 @@ def test_resolver_accepts_only_the_pinned_workspace_development_shim(tmp_path, m
     monkeypatch.setattr(cli.shutil, "which", lambda command: None)
     spec = next(item for item in cli.WEB_APP_SPECS if item.key == "bluearch")
 
-    assert cli._resolve_web_app_executable(spec) == str(local.resolve())
+    assert cli._resolve_web_app_executable(spec) is None
 
 
 def test_resolver_rejects_workspace_development_symlink_to_legacy_binary(tmp_path, monkeypatch):
@@ -966,15 +1066,17 @@ def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
 
     class Result:
         returncode = 0
-        stdout = "abcdef1\n"
+        stdout = ""
         stderr = ""
 
     def fake_resolve(spec):
-        return f"/bin/{spec.commands[0]}"
+        return f"/bin/{spec.command}"
 
     def fake_run(cmd, check=False, capture_output=False, text=False, env=None, timeout=None):
         if cmd[1:] == ["--version"]:
-            return Result()
+            result = Result()
+            result.stdout = f"{Path(cmd[0]).name} {next(spec.minimum_version for spec in cli.WEB_APP_SPECS if spec.command == Path(cmd[0]).name)}\n"
+            return result
         if cmd[0] == "/bin/bluearch-aws-tags":
             exc = cli.subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
             exc.stdout = ""
@@ -984,7 +1086,7 @@ def test_core_start_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "_resolve_web_app_executable", fake_resolve)
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
-    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda host, port: (True, ""))
+    monkeypatch.setattr(cli, "_wait_for_web_app_ready", lambda spec, host: (True, ""))
 
     results = cli._start_web_apps(selection="all", host="127.0.0.1")
 
@@ -1016,13 +1118,125 @@ def test_all_product_remediation_uses_formula_specific_trust():
     from bluearch_core import cli
 
     for spec in cli.WEB_APP_SPECS:
-        formula = spec.commands[0]
+        formula = spec.command
         assert spec.install_command == (
             f"brew trust --formula bluearchio/tap/{formula} && "
             f"brew install bluearchio/tap/{formula}"
         )
         assert "HOMEBREW_NO_REQUIRE_TAP_TRUST" not in spec.install_command
         assert "brew trust bluearchio/tap" not in spec.install_command
+
+
+def test_product_contracts_pin_release_floors_and_health_identities():
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    assert {
+        spec.command: (spec.minimum_version, spec.health_path, spec.health_service)
+        for spec in cli.WEB_APP_SPECS
+    } == {
+        "bluearch-aws-ops": ("0.13.4", "/api/v1/health", "bluearch-aws-ops"),
+        "bluearch-aws-tags": ("0.12.4", "/api/v1/health", "bluearch-aws-tags"),
+        "bluearch-aws-governance": (
+            "0.2.4",
+            "/api/v1/health",
+            "bluearch-aws-governance",
+        ),
+    }
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_status"),
+    [
+        ("bluearch 0.13.4\n", "failed"),
+        ("bluearch-aws-ops development\n", "failed"),
+        ("bluearch-aws-ops 0.13.4-rc1\n", "failed"),
+        ("bluearch-aws-ops 0.13.3\n", "outdated"),
+        ("bluearch-aws-ops 0.13.4 (production)\n", "ok"),
+    ],
+)
+def test_version_probe_requires_exact_public_identity_and_floor(monkeypatch, output, expected_status):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    class Result:
+        returncode = 0
+        stdout = output
+        stderr = ""
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda *args, **kwargs: Result())
+    spec = next(spec for spec in cli.WEB_APP_SPECS if spec.command == "bluearch-aws-ops")
+
+    assert cli._check_web_app_version(spec, "/bin/bluearch-aws-ops").status == expected_status
+
+
+class _ProductHealthResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+def test_product_readiness_requires_exact_health_contract(monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    spec = next(spec for spec in cli.WEB_APP_SPECS if spec.command == "bluearch-aws-tags")
+    monkeypatch.setattr(
+        cli.requests,
+        "get",
+        lambda url, timeout: _ProductHealthResponse(
+            200,
+            {"service": "bluearch-aws-tags", "status": "healthy"},
+        ),
+    )
+
+    assert cli._wait_for_web_app_ready(spec, "127.0.0.1") == (True, "")
+
+
+@pytest.mark.parametrize(
+    ("status_code", "payload", "detail"),
+    [
+        (404, {"service": "bluearch-aws-tags", "status": "healthy"}, "HTTP 404"),
+        (200, {"service": "tag-manager", "status": "healthy"}, "unexpected service"),
+        (200, {"service": "bluearch-aws-tags", "status": "starting"}, "unhealthy status"),
+    ],
+)
+def test_product_readiness_rejects_wrong_endpoint_identity_or_status(
+    monkeypatch, status_code, payload, detail
+):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    spec = next(spec for spec in cli.WEB_APP_SPECS if spec.command == "bluearch-aws-tags")
+    times = iter([0.0, 0.0, 9.0])
+    monkeypatch.setattr(cli.time, "monotonic", lambda: next(times))
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        cli.requests,
+        "get",
+        lambda url, timeout: _ProductHealthResponse(status_code, payload),
+    )
+
+    ready, message = cli._wait_for_web_app_ready(spec, "127.0.0.1")
+
+    assert ready is False
+    assert "/api/v1/health did not become ready" in message
+    assert detail in message
+
+
+def test_core_runtime_uses_public_pid_and_log_names(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    assert PATHS.pid_path.name == "bluearch-aws-core.pid"
+    assert cli.PUBLIC_CORE_LOG_NAME == "bluearch-aws-core.log"
+    assert PATHS.db_path.name == "core.db"
+    assert PATHS.service_token_path.name == "api-token"
 
 
 def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
@@ -1036,7 +1250,7 @@ def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     monkeypatch.setenv(cli.WEB_APP_STOP_TIMEOUT_ENV, "4")
 
     def fake_resolve(spec):
-        return f"/bin/{spec.commands[0]}"
+        return f"/bin/{spec.command}"
 
     class Result:
         returncode = 0
@@ -1070,7 +1284,7 @@ def test_core_stop_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
     commands = []
 
     def fake_resolve(spec):
-        return f"/bin/{spec.commands[0]}"
+        return f"/bin/{spec.command}"
 
     class Result:
         returncode = 0

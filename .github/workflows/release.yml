@@ -21,7 +21,6 @@ jobs:
   verify:
     name: Verify release tag and source
     runs-on: ubuntu-24.04
-    if: startsWith(github.ref_name, 'v')
     permissions:
       contents: read
     steps:
@@ -51,6 +50,10 @@ jobs:
             echo "::error::Release must run from an immutable tag."
             exit 1
           fi
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Release tag ${RELEASE_TAG} must use the exact vX.Y.Z format."
+            exit 1
+          fi
           VERSION="$(python - <<'PY'
           import re
           import tomllib
@@ -71,11 +74,17 @@ jobs:
             echo "::error::Tag ${RELEASE_TAG} must equal v${VERSION}."
             exit 1
           fi
-          git fetch --no-tags origin main:refs/remotes/origin/main
+          git fetch --no-tags origin \
+            +main:refs/remotes/origin/main \
+            +dev:refs/remotes/origin/dev
           TAG_SHA="$(git rev-parse "${RELEASE_TAG}^{commit}")"
           MAIN_SHA="$(git rev-parse "origin/main^{commit}")"
           if [[ "${TAG_SHA}" != "${MAIN_SHA}" ]]; then
             echo "::error::Tag ${RELEASE_TAG} (${TAG_SHA}) does not point at origin/main (${MAIN_SHA})."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "origin/dev^{commit}" "${TAG_SHA}"; then
+            echo "::error::Tag ${RELEASE_TAG} does not contain the promoted origin/dev history."
             exit 1
           fi
       - name: Run full test suite
@@ -248,7 +257,7 @@ jobs:
           codesign --force --timestamp --options runtime --entitlements entitlements.plist --sign "$MACOS_CODESIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" "dist/$BINARY_NAME"
           codesign --verify --strict --verbose=2 "dist/$BINARY_NAME"
           mkdir -p artifacts
-          ditto --norsrc -c -k --keepParent "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
+          ditto --norsrc -c -k "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
           if [[ -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" && -f "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" ]]; then
             xcrun notarytool submit "artifacts/$BINARY_NAME-macos-arm64.zip" \
               --key "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" \
@@ -267,7 +276,12 @@ jobs:
           fi
       - name: Verify exact notarized macOS archive
         shell: bash
-        run: bash scripts/verify_macos_artifact.sh "artifacts/$BINARY_NAME-macos-arm64.zip" "$BINARY_NAME"
+        run: |
+          expected_version="${RELEASE_TAG#v}"
+          bash scripts/verify_macos_artifact.sh \
+            "artifacts/$BINARY_NAME-macos-arm64.zip" \
+            "$BINARY_NAME" \
+            "$expected_version"
       - name: Smoke-test final macOS archive
         shell: bash
         run: |
@@ -277,7 +291,7 @@ jobs:
           ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$smoke_dir"
           file "$smoke_dir/$BINARY_NAME" | grep -Eq 'Mach-O 64-bit executable arm64'
           expected_version="${RELEASE_TAG#v}"
-          "$smoke_dir/$BINARY_NAME" --version | grep -F "$BINARY_NAME $expected_version"
+          [[ "$("$smoke_dir/$BINARY_NAME" --version)" == "$BINARY_NAME $expected_version" ]]
           "$smoke_dir/$BINARY_NAME" --help >/dev/null
           BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
       - name: Generate final macOS archive SBOM

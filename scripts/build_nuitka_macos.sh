@@ -78,6 +78,7 @@ python -m nuitka \
   --include-package-data=rich \
   --include-package-data=pydantic \
   --include-package-data=pydantic_core \
+  --include-package=psutil \
   "${EXTRA_DATA_FLAGS[@]}" \
   --follow-imports \
   --lto=yes \

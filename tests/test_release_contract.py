@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import platform
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -57,10 +58,21 @@ def test_release_gate_requires_exact_tag_version_and_origin_main_sha():
     gate = _step(_workflow()["jobs"]["verify"], "Validate tag, committed version, and main SHA")["run"]
 
     assert "GITHUB_REF_TYPE" in gate
+    assert "^v[0-9]+\\.[0-9]+\\.[0-9]+$" in gate
     assert '"v${VERSION}"' in gate
-    assert "git fetch --no-tags origin main:refs/remotes/origin/main" in gate
+    assert "main:refs/remotes/origin/main" in gate
+    assert "dev:refs/remotes/origin/dev" in gate
     assert 'git rev-parse "${RELEASE_TAG}^{commit}"' in gate
     assert 'git rev-parse "origin/main^{commit}"' in gate
+    assert 'git merge-base --is-ancestor "origin/dev^{commit}" "${TAG_SHA}"' in gate
+
+
+def test_manual_non_tag_release_cannot_skip_verification():
+    verify = _workflow()["jobs"]["verify"]
+
+    assert "if" not in verify
+    gate = _step(verify, "Validate tag, committed version, and main SHA")["run"]
+    assert '"${GITHUB_REF_TYPE}" != "tag"' in gate
 
 
 def test_release_uses_final_archives_for_smoke_sbom_checksum_and_attestation():
@@ -68,16 +80,29 @@ def test_release_uses_final_archives_for_smoke_sbom_checksum_and_attestation():
     linux_sbom = _step(jobs["linux"], "Generate final Linux archive SBOM")
     macos_sbom = _step(jobs["macos"], "Generate final macOS archive SBOM")
     macos_verify = _step(jobs["macos"], "Verify exact notarized macOS archive")
+    macos_package = _step(jobs["macos"], "Codesign and notarize final macOS archive")
     publish_steps = jobs["publish"]["steps"]
 
     assert linux_sbom["with"]["path"].endswith("-linux-x86_64.tar.gz")
     assert macos_sbom["with"]["path"].endswith("-macos-arm64.zip")
-    assert macos_verify["run"].startswith("bash scripts/verify_macos_artifact.sh")
+    assert "--keepParent" not in macos_package["run"]
+    assert 'expected_version="${RELEASE_TAG#v}"' in macos_verify["run"]
+    assert '"$expected_version"' in macos_verify["run"]
     checksum_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate and verify final checksums")
     attest_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate final artifact provenance attestations")
     publish_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Publish release with verified assets")
     assert checksum_index < attest_index < publish_index
     assert publish_steps[attest_index]["with"]["subject-checksums"] == "release-assets/SHA256SUMS"
+
+
+def test_release_build_includes_pinned_process_identity_runtime():
+    requirements = (ROOT / "requirements-release.txt").read_text(encoding="utf-8")
+    linux_build = (ROOT / "scripts" / "build_nuitka_linux.sh").read_text(encoding="utf-8")
+    macos_build = (ROOT / "scripts" / "build_nuitka_macos.sh").read_text(encoding="utf-8")
+
+    assert re.search(r"(?m)^psutil==\d+\.\d+\.\d+$", requirements)
+    assert "--include-package=psutil" in linux_build
+    assert "--include-package=psutil" in macos_build
 
 
 def test_release_does_not_mutate_the_homebrew_tap():
@@ -135,9 +160,14 @@ def test_release_version_setter_does_not_partially_update_metadata(tmp_path, mon
 
 
 def test_committed_release_metadata_is_0_2_6():
-    import tomllib
-
-    package_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    project_match = re.search(
+        r'^\[project\]\s.*?^version\s*=\s*"([^"]+)"$',
+        pyproject_text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert project_match is not None
+    package_version = project_match.group(1)
     namespace: dict[str, object] = {}
     exec((ROOT / "bluearch_core" / "__init__.py").read_text(encoding="utf-8"), namespace)
 
@@ -168,7 +198,12 @@ def test_macos_verifier_rejects_unsigned_final_archive(tmp_path):
         bundle.writestr(info, "#!/bin/sh\nexit 0\n")
 
     result = subprocess.run(
-        [str(ROOT / "scripts" / "verify_macos_artifact.sh"), str(archive), "bluearch-aws-core"],
+        [
+            str(ROOT / "scripts" / "verify_macos_artifact.sh"),
+            str(archive),
+            "bluearch-aws-core",
+            "0.2.6",
+        ],
         text=True,
         capture_output=True,
         check=False,
@@ -176,3 +211,11 @@ def test_macos_verifier_rejects_unsigned_final_archive(tmp_path):
 
     assert result.returncode != 0
     assert "not signed" in (result.stdout + result.stderr).lower()
+
+
+def test_macos_verifier_requires_exact_public_version_output():
+    verifier = (ROOT / "scripts" / "verify_macos_artifact.sh").read_text(encoding="utf-8")
+
+    assert 'EXPECTED_VERSION="$3"' in verifier
+    assert 'expected_output="$PUBLIC_BINARY_NAME $EXPECTED_VERSION"' in verifier
+    assert '[[ "$actual_version" == "$expected_output" ]]' in verifier

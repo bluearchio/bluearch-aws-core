@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import shlex
 import signal
 import shutil
 import socket
@@ -16,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import psutil
 import requests
 import typer
 import uvicorn
@@ -48,6 +48,7 @@ WEB_APP_START_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_START_TIMEOUT_SECONDS"
 DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS = 20.0
 WEB_APP_STOP_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_STOP_TIMEOUT_SECONDS"
 PUBLIC_CORE_EXECUTABLE = "bluearch-aws-core"
+PUBLIC_CORE_LOG_NAME = "bluearch-aws-core.log"
 PUBLIC_CORE_EXECUTABLE_NAMES = frozenset({PUBLIC_CORE_EXECUTABLE, f"{PUBLIC_CORE_EXECUTABLE}.bin"})
 
 
@@ -88,7 +89,6 @@ def start(
     """Start the local BlueArch Core API."""
     PATHS.ensure()
     configure_tls_ca_bundle()
-    _prepare_local_development_aliases()
     try:
         _stop_known_core_servers(port, host)
     except PermissionError as exc:
@@ -97,20 +97,13 @@ def start(
         console.print("[cyan]Fix permissions and retry:[/cyan] chown -R $(whoami) ~/.bluearch-core")
         raise typer.Exit(1) from exc
     if not _is_port_available(host, port):
-        if _is_core_api_running(host, port):
-            console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is already responding on http://{host}:{port}.[/yellow]")
-            console.print("[dim]No restart was performed because the listener PID could not be resolved.[/dim]")
-            if daemon:
-                results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
-                _print_web_app_summary(results)
-            return
-        console.print(f"[red]Port {port} is already in use by a non-{PUBLIC_CORE_EXECUTABLE} process.[/red]")
+        console.print(f"[red]Port {port} is already in use by a process that was not verified as {PUBLIC_CORE_EXECUTABLE}.[/red]")
         console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
         raise typer.Exit(1)
     ensure_service_token()
     migrate_database(import_legacy=True)
     if daemon:
-        log_path = PATHS.log_dir / "bluearch-core.log"
+        log_path = PATHS.log_dir / PUBLIC_CORE_LOG_NAME
         cmd = _daemon_server_command(host, port)
         with log_path.open("ab") as log:
             process = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
@@ -166,13 +159,10 @@ def stop(
             raise typer.Exit(1)
         return
 
-    if _is_core_api_running(host, port):
-        console.print(
-            f"[yellow]{PUBLIC_CORE_EXECUTABLE} is responding on port {port}, "
-            "but no verified public process ID could be stopped.[/yellow]"
-        )
-    else:
-        console.print(f"[red]Port {port} is in use by a non-{PUBLIC_CORE_EXECUTABLE} process.[/red]")
+    console.print(
+        f"[red]Port {port} is in use, but its listener was not verified as "
+        f"{PUBLIC_CORE_EXECUTABLE} and was not stopped.[/red]"
+    )
     console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
     raise typer.Exit(1)
 
@@ -180,16 +170,40 @@ def stop(
 @app.command()
 def status(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT):
     """Show local daemon status."""
-    pid = _read_pid()
-    running = _is_pid_running(pid)
+    listeners = _verified_public_core_listeners(port)
+    pid = next((snapshot.pid for snapshot in listeners if snapshot.pid == _read_pid()), None)
+    if pid is None and listeners:
+        pid = listeners[0].pid
+    running = bool(listeners)
     console.print(f"Process: {'running' if running else 'stopped'}")
     if pid:
         console.print(f"PID: {pid}")
+    if not running:
+        if _listener_pids(port):
+            console.print("API: unverified listener (not queried)")
+        else:
+            console.print("API: unavailable")
+        return
     try:
         response = requests.get(f"http://{host}:{port}/api/v1/core/health", timeout=2)
-        console.print(f"API: {response.status_code} {response.json().get('status')}")
+        payload = response.json()
+        if _is_valid_core_health(response.status_code, payload):
+            console.print(f"API: {response.status_code} {payload.get('status')}")
+        else:
+            console.print("API: incompatible response")
     except Exception as exc:
         console.print(f"API: unavailable ({exc})")
+
+
+@dataclass(frozen=True)
+class ProcessSnapshot:
+    """Immutable identity captured before classifying or signalling a process."""
+
+    pid: int
+    create_time: float
+    argv: tuple[str, ...]
+    exe: str
+    process: psutil.Process
 
 
 def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
@@ -202,10 +216,10 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
 
     stopped = []
     for pid in sorted(pids):
-        if pid == os.getpid() or not _is_pid_running(pid):
+        if pid == os.getpid():
             continue
-        if _is_bluearch_core_process(pid):
-            _terminate_process(pid)
+        snapshot = _public_core_snapshot(pid)
+        if snapshot is not None and _terminate_process(snapshot):
             stopped.append(pid)
 
     if stopped:
@@ -214,7 +228,7 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
             f"{', '.join(map(str, stopped))}[/yellow]"
         )
 
-    if not _is_pid_running(_read_pid()):
+    if _public_core_snapshot(_read_pid()) is None:
         PATHS.pid_path.unlink(missing_ok=True)
     return stopped
 
@@ -230,13 +244,13 @@ def _is_port_available(host: str, port: int) -> bool:
         return True
 
 
-def _is_core_api_running(host: str, port: int) -> bool:
-    test_host = "127.0.0.1" if host == "0.0.0.0" else host
-    try:
-        response = requests.get(f"http://{test_host}:{port}/api/v1/core/health", timeout=0.3)
-        return response.status_code == 200 and response.json().get("service") == "bluearch-core"
-    except Exception:
-        return False
+def _is_valid_core_health(status_code: int, payload: object) -> bool:
+    return (
+        200 <= status_code < 300
+        and isinstance(payload, dict)
+        and payload.get("service") == "bluearch-core"
+        and str(payload.get("status", "")).lower() in {"healthy", "ok"}
+    )
 
 
 def _listener_pids(port: int) -> set[int]:
@@ -265,70 +279,119 @@ def _listener_pids(port: int) -> set[int]:
     return pids
 
 
-def _is_bluearch_core_process(pid: int) -> bool:
-    """Return true only for the public packaged command or known source entry points."""
-    raw_cmdline = _process_cmdline(pid)
+def _capture_process_snapshot(pid: int | None, process: psutil.Process | None = None) -> ProcessSnapshot | None:
+    if not pid:
+        return None
     try:
-        tokens = shlex.split(raw_cmdline)
-    except ValueError:
-        return False
-    if not tokens:
-        return False
+        process = process or psutil.Process(pid)
+        with process.oneshot():
+            return ProcessSnapshot(
+                pid=process.pid,
+                create_time=process.create_time(),
+                argv=tuple(process.cmdline()),
+                exe=process.exe(),
+                process=process,
+            )
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None
 
-    executable_name = Path(tokens[0]).name
-    arguments = tokens[1:]
+
+def _is_bluearch_core_snapshot(snapshot: ProcessSnapshot) -> bool:
+    """Accept only the public packaged executable or exact documented source entry points."""
+    if not snapshot.argv or not snapshot.exe:
+        return False
+    executable_name = Path(snapshot.argv[0]).name
+    backing_executable_name = Path(snapshot.exe).name
+    arguments = list(snapshot.argv[1:])
     if executable_name in PUBLIC_CORE_EXECUTABLE_NAMES:
-        return any(argument in {"start", "run-server"} for argument in arguments)
+        if backing_executable_name not in PUBLIC_CORE_EXECUTABLE_NAMES:
+            return False
+        return bool(arguments) and arguments[0] in {"start", "run-server"}
 
-    if not _is_python_executable_name(executable_name):
+    if not (
+        _is_python_executable_name(executable_name)
+        and _is_python_executable_name(backing_executable_name)
+    ):
         return False
     if _contains_module_invocation(arguments, "bluearch_core.cli"):
-        return any(argument in {"start", "run-server"} for argument in arguments)
-    return _contains_module_invocation(arguments, "uvicorn") and "bluearch_core.app:app" in arguments
-
-
-def _is_python_executable_name(name: str) -> bool:
-    return bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name))
-
-
-def _contains_module_invocation(arguments: list[str], module: str) -> bool:
-    return any(
-        arguments[index : index + 2] == ["-m", module]
-        for index in range(max(0, len(arguments) - 1))
+        return len(arguments) > 2 and arguments[2] in {"start", "run-server"}
+    return (
+        _contains_module_invocation(arguments, "uvicorn")
+        and len(arguments) > 2
+        and arguments[2] == "bluearch_core.app:app"
     )
 
 
-def _process_cmdline(pid: int) -> str:
-    try:
-        import psutil
-
-        return shlex.join(psutil.Process(pid).cmdline())
-    except Exception:
-        try:
-            proc = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "command="],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return proc.stdout.strip()
-        except Exception:
-            return ""
+def _is_python_executable_name(name: str) -> bool:
+    return bool(re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name.lower()))
 
 
-def _terminate_process(pid: int) -> None:
+def _contains_module_invocation(arguments: list[str], module: str) -> bool:
+    return arguments[:2] == ["-m", module]
+
+
+def _public_core_snapshot(pid: int | None) -> ProcessSnapshot | None:
+    snapshot = _capture_process_snapshot(pid)
+    if snapshot is None or not _is_bluearch_core_snapshot(snapshot):
+        return None
+    return snapshot
+
+
+def _revalidate_public_core_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapshot | None:
+    """Fail closed if a PID was reused or its executable identity changed."""
+    current = _capture_process_snapshot(snapshot.pid)
+    if current is None:
+        return None
+    if (
+        current.create_time != snapshot.create_time
+        or current.argv != snapshot.argv
+        or current.exe != snapshot.exe
+        or not _is_bluearch_core_snapshot(current)
+    ):
+        return None
+    return current
+
+
+def _verified_public_core_listeners(port: int) -> list[ProcessSnapshot]:
+    verified: list[ProcessSnapshot] = []
+    for pid in sorted(_listener_pids(port)):
+        snapshot = _public_core_snapshot(pid)
+        if snapshot is None:
+            continue
+        current = _revalidate_public_core_snapshot(snapshot)
+        if current is not None:
+            verified.append(current)
+    return verified
+
+
+def _terminate_process(snapshot: ProcessSnapshot) -> bool:
+    current = _revalidate_public_core_snapshot(snapshot)
+    if current is None:
+        return False
     try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    for _ in range(50):
-        if not _is_pid_running(pid):
-            return
-        time.sleep(0.1)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
+        current.process.send_signal(signal.SIGTERM)
+        current.process.wait(timeout=5)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    except psutil.TimeoutExpired:
         pass
+
+    current = _revalidate_public_core_snapshot(snapshot)
+    if current is None:
+        return False
+    try:
+        current.process.send_signal(signal.SIGKILL)
+        current.process.wait(timeout=5)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    except psutil.TimeoutExpired:
+        return False
 
 
 def _wait_for_daemon(process: subprocess.Popen, host: str, port: int, log_path: Path) -> None:
@@ -341,13 +404,22 @@ def _wait_for_daemon(process: subprocess.Popen, host: str, port: int, log_path: 
             raise typer.Exit(1)
         try:
             response = requests.get(url, timeout=0.2)
-            if response.status_code < 500:
+            listener_pids = _listener_pids(port)
+            snapshot = _public_core_snapshot(process.pid)
+            if (
+                process.pid in listener_pids
+                and snapshot is not None
+                and _revalidate_public_core_snapshot(snapshot) is not None
+                and _is_valid_core_health(response.status_code, response.json())
+            ):
                 return
         except requests.RequestException:
             pass
         time.sleep(DAEMON_READY_POLL_INTERVAL_SECONDS)
 
-    _terminate_process(process.pid)
+    snapshot = _public_core_snapshot(process.pid)
+    if snapshot is not None:
+        _terminate_process(snapshot)
     PATHS.pid_path.unlink(missing_ok=True)
     console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} did not become ready on {url}. See logs: {log_path}[/red]")
     raise typer.Exit(1)
@@ -396,39 +468,17 @@ def _is_packaged_runtime() -> bool:
     return getattr(main_module, "__compiled__", None) is not None or executable_name in PUBLIC_CORE_EXECUTABLE_NAMES
 
 
-def _prepare_local_development_aliases() -> None:
-    """Refresh local command shims when running from a BlueArch workspace checkout."""
-    workspace_root = Path(__file__).resolve().parents[2]
-    makefile = workspace_root / "Makefile"
-    alias_file = workspace_root / ".bluearch-local-aliases"
-    local_bin = workspace_root / ".local-bin"
-    command_name = Path(sys.argv[0]).name
-    if command_name != "bluearch-core-local" and not alias_file.exists():
-        return
-    if not makefile.exists():
-        return
-
-    subprocess.run(
-        ["make", "-s", "aliases"],
-        cwd=workspace_root,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if local_bin.exists():
-        os.environ["PATH"] = f"{local_bin}{os.pathsep}{os.environ.get('PATH', '')}"
-
-
 @dataclass(frozen=True)
 class WebAppSpec:
     key: str
     label: str
     display_name: str
     env_var: str
-    commands: tuple[str, ...]
+    command: str
     port: int
+    health_path: str
+    health_service: str
     install_command: str
-    dev_install_command: str
     minimum_version: str
 
 
@@ -453,11 +503,12 @@ WEB_APP_SPECS = (
         "bluearch-aws-ops",
         "bluearch-aws-ops web",
         "BLUEARCH_CORE_BLUEARCH_CMD",
-        ("bluearch-aws-ops", "bluearch-local"),
+        "bluearch-aws-ops",
         8095,
+        "/api/v1/health",
+        "bluearch-aws-ops",
         "brew trust --formula bluearchio/tap/bluearch-aws-ops && "
         "brew install bluearchio/tap/bluearch-aws-ops",
-        "pipx install -e ../bluearch-aws-ops",
         MINIMUM_PRODUCT_VERSIONS.get("bluearch", "0.0.0"),
     ),
     WebAppSpec(
@@ -465,11 +516,12 @@ WEB_APP_SPECS = (
         "bluearch-aws-tags",
         "bluearch-aws-tags web",
         "BLUEARCH_CORE_TAG_MANAGER_CMD",
-        ("bluearch-aws-tags", "tag-manager-local"),
+        "bluearch-aws-tags",
         8096,
+        "/api/v1/health",
+        "bluearch-aws-tags",
         "brew trust --formula bluearchio/tap/bluearch-aws-tags && "
         "brew install bluearchio/tap/bluearch-aws-tags",
-        "pipx install -e ../bluearch-aws-tags",
         MINIMUM_PRODUCT_VERSIONS.get("tag-manager", "0.0.0"),
     ),
     WebAppSpec(
@@ -477,17 +529,17 @@ WEB_APP_SPECS = (
         "bluearch-aws-governance",
         "bluearch-aws-governance web",
         "BLUEARCH_CORE_GOVERNANCE_CMD",
-        ("bluearch-aws-governance", "cloud-governance-local"),
+        "bluearch-aws-governance",
         8097,
+        "/api/v1/health",
+        "bluearch-aws-governance",
         "brew trust --formula bluearchio/tap/bluearch-aws-governance && "
         "brew install bluearchio/tap/bluearch-aws-governance",
-        "pipx install -e ../bluearch-aws-governance",
         MINIMUM_PRODUCT_VERSIONS.get("governance-hub", "0.0.0"),
     ),
 )
 
 SEMVER_RE = re.compile(r"\bv?(\d+)\.(\d+)\.(\d+)(?:[-+][0-9A-Za-z.-]+)?\b")
-COMMIT_SHA_RE = re.compile(r"\b[0-9a-f]{7,40}\b", re.IGNORECASE)
 
 
 def _start_web_apps(selection: str, host: str, core_url: str | None = None) -> list[WebAppStartResult]:
@@ -584,7 +636,7 @@ def _start_single_web_app(spec: WebAppSpec, host: str, core_url: str) -> WebAppS
             message=output,
             exit_code=result.returncode,
         )
-    ready, ready_message = _wait_for_web_app_ready(host, spec.port)
+    ready, ready_message = _wait_for_web_app_ready(spec, host)
     if not ready:
         message = ready_message
         if output:
@@ -599,17 +651,33 @@ def _start_single_web_app(spec: WebAppSpec, host: str, core_url: str) -> WebAppS
     return WebAppStartResult(spec=spec, status="started", url=url)
 
 
-def _wait_for_web_app_ready(host: str, port: int) -> tuple[bool, str]:
-    health_url = f"http://{_test_host(host)}:{port}/api/v1/system/health"
+def _wait_for_web_app_ready(spec: WebAppSpec, host: str) -> tuple[bool, str]:
+    health_url = f"http://{_test_host(host)}:{spec.port}{spec.health_path}"
     deadline = time.monotonic() + 8
     last_error = ""
     while time.monotonic() < deadline:
         try:
             response = requests.get(health_url, timeout=0.3)
-            if response.status_code < 500:
+            try:
+                payload = response.json()
+            except ValueError:
+                payload = None
+            if (
+                200 <= response.status_code < 300
+                and isinstance(payload, dict)
+                and payload.get("service") == spec.health_service
+                and str(payload.get("status", "")).lower() in {"healthy", "ok"}
+            ):
                 return True, ""
-            last_error = f"HTTP {response.status_code}"
-        except requests.RequestException as exc:
+            if not 200 <= response.status_code < 300:
+                last_error = f"HTTP {response.status_code}"
+            elif not isinstance(payload, dict):
+                last_error = "invalid JSON health response"
+            elif payload.get("service") != spec.health_service:
+                last_error = f"unexpected service {payload.get('service')!r}"
+            else:
+                last_error = f"unhealthy status {payload.get('status')!r}"
+        except (requests.RequestException, ValueError) as exc:
             last_error = str(exc)
         time.sleep(0.2)
     detail = f": {last_error}" if last_error else ""
@@ -716,7 +784,7 @@ def _selected_web_apps(selection: str) -> list[WebAppSpec]:
 
 
 def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
-    public_command = spec.commands[0]
+    public_command = spec.command
     explicit = os.environ.get(spec.env_var)
     if explicit:
         explicit_path = Path(explicit).expanduser()
@@ -725,21 +793,7 @@ def _resolve_web_app_executable(spec: WebAppSpec) -> str | None:
         candidate = explicit_path if explicit_path.is_absolute() else shutil.which(explicit)
         return _pin_public_executable(candidate, public_command)
 
-    workspace_root = Path(__file__).resolve().parents[2]
-    local_candidates = {
-        "bluearch-local": workspace_root / ".local-bin" / "bluearch-local",
-        "tag-manager-local": workspace_root / ".local-bin" / "tag-manager-local",
-        "cloud-governance-local": workspace_root / ".local-bin" / "cloud-governance-local",
-    }
-    development_command = spec.commands[1] if len(spec.commands) > 1 else ""
-    local = local_candidates.get(development_command)
-    if local and not local.is_symlink() and local.is_file() and os.access(local, os.X_OK):
-        return str(local.resolve())
-
-    pinned = _pin_public_executable(shutil.which(public_command), public_command)
-    if pinned:
-        return pinned
-    return None
+    return _pin_public_executable(shutil.which(public_command), public_command)
 
 
 def _pin_public_executable(executable: str | Path | None, public_command: str) -> str | None:
@@ -759,13 +813,6 @@ def _pin_public_executable(executable: str | Path | None, public_command: str) -
 
 
 def _check_web_app_version(spec: WebAppSpec, executable: str) -> WebAppVersionCheck:
-    if _core_uses_development_channel() and _is_homebrew_binary(executable):
-        return WebAppVersionCheck(
-            "unsupported",
-            "The development core build will not start a Homebrew production product binary. "
-            f"Install the development build with: {spec.dev_install_command}",
-        )
-
     env = os.environ.copy()
     env["BLUEARCH_CORE_VERSION_PROBE"] = "1"
     env["BLUEARCH_SKIP_UPDATE_CHECK"] = "1"
@@ -794,16 +841,19 @@ def _check_web_app_version(spec: WebAppSpec, executable: str) -> WebAppVersionCh
             f"Unable to read {spec.label} version from {executable}: {message}",
         )
 
-    installed_version = _extract_semver(output)
+    installed_version = _extract_identified_semver(output, spec.command)
     minimum_version = _parse_semver(spec.minimum_version)
-    if _core_uses_development_channel() and not _is_development_web_app_binary(executable, output):
+    if installed_version is None:
         return WebAppVersionCheck(
-            "unsupported",
-            "The development core build will not start a production product binary. "
-            f"Install the development build with: {spec.dev_install_command}",
+            "failed",
+            f"{spec.label} --version did not identify {spec.command} with a semantic version.",
         )
-
-    if installed_version and minimum_version and installed_version < minimum_version:
+    if minimum_version is None:
+        return WebAppVersionCheck(
+            "failed",
+            f"Core has an invalid minimum version configured for {spec.label}: {spec.minimum_version}.",
+        )
+    if installed_version < minimum_version:
         return WebAppVersionCheck(
             "outdated",
             f"Installed {spec.label} version {_format_version(installed_version)} is older than "
@@ -843,31 +893,14 @@ def _web_app_stop_timeout_seconds() -> float:
         return DEFAULT_WEB_APP_STOP_TIMEOUT_SECONDS
 
 
-def _core_uses_development_channel() -> bool:
-    command_name = Path(sys.argv[0]).name
-    if command_name == "bluearch-core-local":
-        return True
-    return _parse_semver(__version__) is None
-
-
-def _is_development_web_app_binary(executable: str, version_output: str) -> bool:
-    path = Path(executable)
-    if path.name.endswith("-local") or ".local-bin" in path.parts:
-        return True
-    lower_output = version_output.lower()
-    if "development" in lower_output or "dev build" in lower_output:
-        return True
-    return _extract_semver(version_output) is None and bool(COMMIT_SHA_RE.search(version_output))
-
-
-def _is_homebrew_binary(executable: str) -> bool:
-    path = Path(executable)
-    candidates = {str(path).lower()}
-    try:
-        candidates.add(str(path.resolve()).lower())
-    except OSError:
-        pass
-    return any("/homebrew/" in item or "/cellar/" in item for item in candidates)
+def _extract_identified_semver(value: str, command: str) -> tuple[int, int, int] | None:
+    pattern = re.compile(
+        rf"(?m)^\s*{re.escape(command)}\s+v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?(?:\s|$)"
+    )
+    match = pattern.search(value)
+    if not match:
+        return None
+    return tuple(int(part) for part in match.groups())
 
 
 def _extract_semver(value: str) -> tuple[int, int, int] | None:
@@ -1165,16 +1198,6 @@ def _read_pid() -> int | None:
         return int(PATHS.pid_path.read_text(encoding="utf-8").strip())
     except ValueError:
         return None
-
-
-def _is_pid_running(pid: int | None) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 if __name__ == "__main__":

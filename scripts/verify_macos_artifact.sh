@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (($# != 2)); then
-  echo "Usage: $0 ZIP_PATH PUBLIC_BINARY_NAME" >&2
+if (($# != 3)); then
+  echo "Usage: $0 ZIP_PATH PUBLIC_BINARY_NAME EXPECTED_VERSION" >&2
   exit 2
 fi
 
 ZIP_PATH="$1"
 PUBLIC_BINARY_NAME="$2"
+EXPECTED_VERSION="$3"
 
 [[ -f "$ZIP_PATH" ]] || {
   echo "Artifact does not exist: $ZIP_PATH" >&2
@@ -15,6 +16,10 @@ PUBLIC_BINARY_NAME="$2"
 }
 [[ "$PUBLIC_BINARY_NAME" == "${PUBLIC_BINARY_NAME##*/}" && -n "$PUBLIC_BINARY_NAME" ]] || {
   echo "Public binary name must be a basename" >&2
+  exit 1
+}
+[[ "$EXPECTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  echo "Expected version must use the exact X.Y.Z format" >&2
   exit 1
 }
 
@@ -38,3 +43,10 @@ ditto -x -k "$ZIP_PATH" "$VERIFY_DIR"
 }
 codesign --verify --deep --strict --verbose=2 "$VERIFY_DIR/$PUBLIC_BINARY_NAME"
 spctl --assess --type execute --verbose=4 "$VERIFY_DIR/$PUBLIC_BINARY_NAME"
+
+actual_version="$("$VERIFY_DIR/$PUBLIC_BINARY_NAME" --version)"
+expected_output="$PUBLIC_BINARY_NAME $EXPECTED_VERSION"
+[[ "$actual_version" == "$expected_output" ]] || {
+  echo "macOS binary version mismatch: expected '$expected_output', got '$actual_version'" >&2
+  exit 1
+}

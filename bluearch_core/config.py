@@ -34,7 +34,7 @@ class CorePaths:
             runtime_dir=runtime_dir,
             log_dir=log_dir,
             db_path=db_path,
-            pid_path=runtime_dir / "bluearch-core.pid",
+            pid_path=runtime_dir / "bluearch-aws-core.pid",
             service_token_path=runtime_dir / "api-token",
         )
 
@@ -65,4 +65,3 @@ LEGACY_DB_CANDIDATES = [
     Path(os.environ.get("BLUEARCH_LEGACY_DB_PATH", "~/.bluearch/data/bluearch.db")).expanduser(),
     Path(os.environ.get("TAG_MANAGER_LEGACY_DB_PATH", "~/.tag-manager/data/tag-manager.db")).expanduser(),
 ]
-
