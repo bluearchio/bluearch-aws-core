@@ -77,10 +77,15 @@ jobs:
           git fetch --no-tags origin \
             +main:refs/remotes/origin/main \
             +dev:refs/remotes/origin/dev
-          TAG_SHA="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          TAG_SHA="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")"
+          HEAD_SHA="$(git rev-parse "HEAD^{commit}")"
           MAIN_SHA="$(git rev-parse "origin/main^{commit}")"
-          if [[ "${TAG_SHA}" != "${MAIN_SHA}" ]]; then
-            echo "::error::Tag ${RELEASE_TAG} (${TAG_SHA}) does not point at origin/main (${MAIN_SHA})."
+          if [[ "${TAG_SHA}" != "${HEAD_SHA}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} (${TAG_SHA}) does not match checked-out HEAD (${HEAD_SHA})."
+            exit 1
+          fi
+          if [[ "${HEAD_SHA}" != "${MAIN_SHA}" ]]; then
+            echo "::error::Checked-out HEAD (${HEAD_SHA}) does not match origin/main (${MAIN_SHA})."
             exit 1
           fi
           if ! git merge-base --is-ancestor "origin/dev^{commit}" "${TAG_SHA}"; then
@@ -147,8 +152,12 @@ jobs:
           tar -xzf "$archive" -C "$smoke_dir" --no-same-owner --no-same-permissions
           test -x "$smoke_dir/$BINARY_NAME"
           file "$smoke_dir/$BINARY_NAME" | grep -Eq 'ELF 64-bit.*x86-64'
-          expected_version="${RELEASE_TAG#v}"
-          "$smoke_dir/$BINARY_NAME" --version | grep -F "$BINARY_NAME $expected_version"
+          expected_version="$BINARY_NAME ${RELEASE_TAG#v}"
+          actual_version="$("$smoke_dir/$BINARY_NAME" --version)"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "::error::Expected exact version output '$expected_version', got '$actual_version'."
+            exit 1
+          fi
           "$smoke_dir/$BINARY_NAME" --help >/dev/null
           BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
       - name: Generate final Linux archive SBOM

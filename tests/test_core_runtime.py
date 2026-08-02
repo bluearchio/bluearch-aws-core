@@ -931,6 +931,84 @@ def test_stop_handles_managed_onefile_listener_then_launcher_without_unrelated_p
     assert not PATHS.identity_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("reused_pid", "listener_pids"),
+    [
+        pytest.param(101, {101}, id="listener"),
+        pytest.param(100, set(), id="launcher"),
+    ],
+)
+def test_stop_does_not_fall_back_to_public_name_after_managed_pid_reuse(
+    tmp_path, monkeypatch, reused_pid, listener_pids
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    original = _onefile_tree_snapshots(cli)
+    record = cli.ManagedCoreProcessRecord(
+        listener=cli._process_identity(original[101]),
+        launcher=cli._process_identity(original[100]),
+    )
+    PATHS.ensure()
+    cli._write_managed_core_record(record)
+
+    reused = _fake_core_snapshot(
+        cli,
+        pid=reused_pid,
+        argv=("/opt/homebrew/bin/bluearch-aws-core", "run-server"),
+        exe="/opt/homebrew/bin/bluearch-aws-core",
+        create_time=999.0,
+        process=_FakeTreeProcess(reused_pid),
+    )
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: listener_pids)
+    monkeypatch.setattr(
+        cli,
+        "_capture_process_snapshot",
+        lambda pid, process=None: reused if pid == reused_pid else None,
+    )
+    signalled = []
+    monkeypatch.setattr(
+        cli,
+        "_terminate_process",
+        lambda snapshot, expected_identity=None: signalled.append(snapshot.pid) or True,
+    )
+
+    assert cli._stop_known_core_servers(8094) == []
+    assert signalled == []
+    assert not PATHS.pid_path.exists()
+    assert not PATHS.identity_path.exists()
+
+
+def test_stop_does_not_use_legacy_pid_when_identity_record_is_invalid(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    PATHS.identity_path.write_text("{invalid", encoding="utf-8")
+    PATHS.pid_path.write_text("777", encoding="utf-8")
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: set())
+    monkeypatch.setattr(
+        cli,
+        "_public_core_snapshot",
+        lambda pid: pytest.fail("invalid managed records must disable legacy PID fallback"),
+    )
+    monkeypatch.setattr(
+        cli,
+        "_terminate_process",
+        lambda *args, **kwargs: pytest.fail("an invalid managed record must not signal a PID"),
+    )
+
+    assert cli._stop_known_core_servers(8094) == []
+    assert not PATHS.pid_path.exists()
+    assert not PATHS.identity_path.exists()
+
+
 def test_core_start_web_app_selection_accepts_public_product_aliases(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))

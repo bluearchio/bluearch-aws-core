@@ -179,6 +179,16 @@ def test_installer_accepts_one_verified_top_level_public_executable(tmp_path):
     assert os.access(installed, os.X_OK)
 
 
+def test_installer_macos_guidance_trusts_only_core_formula_before_install():
+    installer = INSTALLER.read_text(encoding="utf-8")
+    trust = "brew trust --formula bluearchio/tap/bluearch-aws-core"
+    install = "brew install bluearchio/tap/bluearch-aws-core"
+
+    assert installer.count(trust) == 1
+    assert installer.count(install) == 1
+    assert installer.index(trust) < installer.index(install)
+
+
 @pytest.mark.parametrize("mode", [0o644, 0o600])
 def test_installer_rejects_nonexecutable_public_file(tmp_path, mode):
     result, installed = _run_installer(

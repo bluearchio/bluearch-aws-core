@@ -230,6 +230,7 @@ class ManagedCoreProcessRecord:
 
 def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
     """Stop exact public listeners plus the listener/launcher identities we launched."""
+    identity_record_exists = PATHS.identity_path.exists()
     record = _read_managed_core_record()
     listener_pids = sorted(_listener_pids(target_port))
     managed_listener_pid = record.listener.pid if record else None
@@ -238,7 +239,7 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
         ordered_pids.append(managed_listener_pid)
     if record and record.launcher.pid not in ordered_pids:
         ordered_pids.append(record.launcher.pid)
-    if record is None:
+    if record is None and not identity_record_exists:
         legacy_pid = _read_pid()
         if legacy_pid and legacy_pid not in ordered_pids:
             ordered_pids.insert(0, legacy_pid)
@@ -248,10 +249,12 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
         if pid == os.getpid():
             continue
         expected = _record_identity_for_pid(record, pid)
-        snapshot = _snapshot_matching_identity(expected) if expected else None
-        if snapshot is None:
+        if expected is not None:
+            snapshot = _snapshot_matching_identity(expected)
+            if snapshot is None:
+                continue
+        else:
             snapshot = _public_core_snapshot(pid)
-            expected = None
         if snapshot is None:
             continue
         if (

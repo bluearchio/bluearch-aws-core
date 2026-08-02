@@ -62,8 +62,11 @@ def test_release_gate_requires_exact_tag_version_and_origin_main_sha():
     assert '"v${VERSION}"' in gate
     assert "main:refs/remotes/origin/main" in gate
     assert "dev:refs/remotes/origin/dev" in gate
-    assert 'git rev-parse "${RELEASE_TAG}^{commit}"' in gate
+    assert 'git rev-parse "refs/tags/${RELEASE_TAG}^{commit}"' in gate
+    assert 'git rev-parse "HEAD^{commit}"' in gate
     assert 'git rev-parse "origin/main^{commit}"' in gate
+    assert '"${TAG_SHA}" != "${HEAD_SHA}"' in gate
+    assert '"${HEAD_SHA}" != "${MAIN_SHA}"' in gate
     assert 'git merge-base --is-ancestor "origin/dev^{commit}" "${TAG_SHA}"' in gate
 
 
@@ -88,6 +91,10 @@ def test_release_uses_final_archives_for_smoke_sbom_checksum_and_attestation():
     assert "--keepParent" not in macos_package["run"]
     assert 'expected_version="${RELEASE_TAG#v}"' in macos_verify["run"]
     assert '"$expected_version"' in macos_verify["run"]
+    linux_verify = _step(jobs["linux"], "Verify and smoke-test final Linux archive")["run"]
+    assert 'expected_version="$BINARY_NAME ${RELEASE_TAG#v}"' in linux_verify
+    assert '[[ "$actual_version" != "$expected_version" ]]' in linux_verify
+    assert "grep -F \"$BINARY_NAME $expected_version\"" not in linux_verify
     checksum_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate and verify final checksums")
     attest_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate final artifact provenance attestations")
     publish_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Publish release with verified assets")

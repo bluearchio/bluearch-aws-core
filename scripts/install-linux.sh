@@ -156,7 +156,11 @@ install_release() {
 
 case "$(uname -s)" in
   Linux) ;;
-  *) fail "This installer supports Linux only. On macOS, use: brew install bluearchio/tap/bluearch-aws-core" ;;
+  *)
+    fail "This installer supports Linux only. On macOS, run:
+  brew trust --formula bluearchio/tap/bluearch-aws-core
+  brew install bluearchio/tap/bluearch-aws-core"
+    ;;
 esac
 
 case "$(uname -m)" in
