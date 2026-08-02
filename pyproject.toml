@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bluearch-aws-core"
-version = "0.2.7"
+version = "0.2.8"
 description = "BlueArch shared local runtime for setup, inventory, scans, notifications, and product storage."
 readme = "README.md"
 requires-python = ">=3.10"
