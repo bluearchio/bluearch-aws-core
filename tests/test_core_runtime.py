@@ -907,15 +907,21 @@ def test_stop_handles_managed_onefile_listener_then_launcher_without_unrelated_p
     )
     PATHS.ensure()
     cli._write_managed_core_record(record)
-    running = {100, 101, 999}
+    running = {100, 101, 998, 999}
     stopped = []
-    monkeypatch.setattr(cli, "_listener_pids", lambda port: {101, 999})
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {101, 998, 999})
     monkeypatch.setattr(
         cli,
         "_snapshot_matching_identity",
         lambda identity: snapshots[identity.pid] if identity.pid in running else None,
     )
-    monkeypatch.setattr(cli, "_public_core_snapshot", lambda pid: None)
+    monkeypatch.setattr(
+        cli,
+        "_public_core_snapshot",
+        lambda pid: pytest.fail(
+            "a valid managed record must disable name-based listener fallback"
+        ),
+    )
 
     def fake_terminate(snapshot, expected_identity=None):
         stopped.append(snapshot.pid)
@@ -926,6 +932,7 @@ def test_stop_handles_managed_onefile_listener_then_launcher_without_unrelated_p
 
     assert cli._stop_known_core_servers(8094) == [101, 100]
     assert stopped == [101, 100]
+    assert 998 in running
     assert 999 in running
     assert not PATHS.pid_path.exists()
     assert not PATHS.identity_path.exists()
@@ -981,8 +988,9 @@ def test_stop_does_not_fall_back_to_public_name_after_managed_pid_reuse(
     assert not PATHS.identity_path.exists()
 
 
-def test_stop_does_not_use_legacy_pid_when_identity_record_is_invalid(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("invalid_record_state", ["malformed", "unreadable", "pid-mismatch"])
+def test_stop_does_not_use_any_fallback_when_identity_record_is_invalid(
+    tmp_path, monkeypatch, invalid_record_state
 ):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
@@ -990,21 +998,39 @@ def test_stop_does_not_use_legacy_pid_when_identity_record_is_invalid(
     from bluearch_core.config import PATHS
 
     PATHS.ensure()
-    PATHS.identity_path.write_text("{invalid", encoding="utf-8")
-    PATHS.pid_path.write_text("777", encoding="utf-8")
-    monkeypatch.setattr(cli, "_listener_pids", lambda port: set())
-    monkeypatch.setattr(
-        cli,
-        "_public_core_snapshot",
-        lambda pid: pytest.fail("invalid managed records must disable legacy PID fallback"),
-    )
+    snapshots = _onefile_tree_snapshots(cli)
+    if invalid_record_state == "pid-mismatch":
+        record = cli.ManagedCoreProcessRecord(
+            listener=cli._process_identity(snapshots[101]),
+            launcher=cli._process_identity(snapshots[100]),
+        )
+        cli._write_managed_core_record(record)
+        PATHS.pid_path.write_text("777", encoding="utf-8")
+    else:
+        PATHS.identity_path.write_text("{invalid", encoding="utf-8")
+        PATHS.pid_path.write_text("777", encoding="utf-8")
+
+    if invalid_record_state == "unreadable":
+        original_read_text = Path.read_text
+
+        def unreadable_identity(path, *args, **kwargs):
+            if path == PATHS.identity_path:
+                raise PermissionError("identity record is unreadable")
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable_identity)
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {998})
+    monkeypatch.setattr(cli, "_public_core_snapshot", lambda pid: snapshots[pid])
+    signalled = []
     monkeypatch.setattr(
         cli,
         "_terminate_process",
-        lambda *args, **kwargs: pytest.fail("an invalid managed record must not signal a PID"),
+        lambda snapshot, expected_identity=None: signalled.append(snapshot.pid) or True,
     )
 
     assert cli._stop_known_core_servers(8094) == []
+    assert signalled == []
     assert not PATHS.pid_path.exists()
     assert not PATHS.identity_path.exists()
 

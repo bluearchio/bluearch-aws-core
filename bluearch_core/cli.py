@@ -229,17 +229,21 @@ class ManagedCoreProcessRecord:
 
 
 def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
-    """Stop exact public listeners plus the listener/launcher identities we launched."""
-    identity_record_exists = PATHS.identity_path.exists()
+    """Stop persisted identities, falling back to public names only without a record."""
+    identity_record_exists = _managed_core_identity_record_exists()
     record = _read_managed_core_record()
+    identity_record_exists = (
+        identity_record_exists or _managed_core_identity_record_exists()
+    )
     listener_pids = sorted(_listener_pids(target_port))
-    managed_listener_pid = record.listener.pid if record else None
-    ordered_pids = list(listener_pids)
-    if managed_listener_pid and managed_listener_pid not in ordered_pids:
-        ordered_pids.append(managed_listener_pid)
-    if record and record.launcher.pid not in ordered_pids:
-        ordered_pids.append(record.launcher.pid)
-    if record is None and not identity_record_exists:
+    if identity_record_exists:
+        ordered_pids = []
+        if record is not None:
+            ordered_pids.append(record.listener.pid)
+            if record.launcher.pid != record.listener.pid:
+                ordered_pids.append(record.launcher.pid)
+    else:
+        ordered_pids = list(listener_pids)
         legacy_pid = _read_pid()
         if legacy_pid and legacy_pid not in ordered_pids:
             ordered_pids.insert(0, legacy_pid)
@@ -1487,6 +1491,17 @@ def _read_managed_core_record() -> ManagedCoreProcessRecord | None:
     if _read_pid() != listener.pid:
         return None
     return ManagedCoreProcessRecord(listener=listener, launcher=launcher)
+
+
+def _managed_core_identity_record_exists() -> bool:
+    """Treat an inaccessible identity path as present so process cleanup fails closed."""
+    try:
+        PATHS.identity_path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _read_pid() -> int | None:
