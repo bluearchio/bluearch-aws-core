@@ -96,16 +96,72 @@ def test_manual_non_tag_release_cannot_skip_verification():
     assert '"${GITHUB_REF_TYPE}" != "tag"' in gate
 
 
-def test_release_uses_final_archives_for_smoke_sbom_checksum_and_attestation():
+def test_release_credentials_fail_fast_after_source_validation():
+    verify = _workflow()["jobs"]["verify"]
+    names = [step.get("name") for step in verify["steps"]]
+    credentials = _step(verify, "Validate release credentials")
+
+    assert names.index("Validate tag, committed version, and main SHA") < names.index(
+        "Validate release credentials"
+    ) < names.index("Run full test suite")
+    assert credentials["env"] == {
+        "MACOS_CERTIFICATE_P12_BASE64": "${{ secrets.MACOS_CERTIFICATE_P12_BASE64 || secrets.APPLE_CERTIFICATE_BASE64 || secrets.MACOS_CERTIFICATE }}",
+        "MACOS_CERTIFICATE_PASSWORD": "${{ secrets.MACOS_CERTIFICATE_PASSWORD || secrets.APPLE_CERTIFICATE_PASSWORD || secrets.MACOS_CERTIFICATE_PWD }}",
+        "APPLE_API_KEY_P8_BASE64": "${{ secrets.APPLE_API_KEY_P8_BASE64 }}",
+        "APPLE_API_KEY_ID": "${{ secrets.APPLE_API_KEY_ID }}",
+        "APPLE_API_ISSUER_ID": "${{ secrets.APPLE_API_ISSUER_ID }}",
+        "APPLE_ID": "${{ secrets.APPLE_ID }}",
+        "APPLE_ID_PASSWORD": "${{ secrets.APPLE_ID_PASSWORD || secrets.APPLE_APP_SPECIFIC_PASSWORD }}",
+        "APPLE_TEAM_ID": "${{ secrets.APPLE_TEAM_ID }}",
+        "HOMEBREW_TAP_TOKEN_2": "${{ secrets.HOMEBREW_TAP_TOKEN_2 }}",
+    }
+    gate = credentials["run"]
+    assert "MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD HOMEBREW_TAP_TOKEN_2" in gate
+    assert "APPLE_API_KEY_P8_BASE64" in gate
+    assert "APPLE_API_KEY_ID" in gate
+    assert "APPLE_API_ISSUER_ID" in gate
+    assert "APPLE_ID_PASSWORD" in gate
+    assert "APPLE_TEAM_ID" in gate
+    assert "api_notarization_ready == 0 && apple_id_notarization_ready == 0" in gate
+    assert 'GH_TOKEN="$HOMEBREW_TAP_TOKEN_2" gh api "repos/${HOMEBREW_TAP_REPO}"' in gate
+    assert ".permissions.push" in gate
+    assert ".allow_auto_merge" in gate
+    assert '"$actual_repo" != "$HOMEBREW_TAP_REPO"' in gate
+    assert '"$can_push" != "true"' in gate
+    assert '"$auto_merge" != "true"' in gate
+    assert 'GH_TOKEN="$HOMEBREW_TAP_TOKEN_2" gh pr list' in gate
+    assert "GH_TOKEN" not in credentials["env"]
+    assert "secrets." not in gate
+
+
+def test_release_extracts_verified_final_archives_for_sbom_generation():
     jobs = _workflow()["jobs"]
+    linux_steps = jobs["linux"]["steps"]
+    macos_steps = jobs["macos"]["steps"]
+    linux_extract = _step(jobs["linux"], "Extract final Linux archive for SBOM")
+    macos_extract = _step(jobs["macos"], "Extract final macOS archive for SBOM")
     linux_sbom = _step(jobs["linux"], "Generate final Linux archive SBOM")
     macos_sbom = _step(jobs["macos"], "Generate final macOS archive SBOM")
     macos_verify = _step(jobs["macos"], "Verify exact notarized macOS archive")
     macos_package = _step(jobs["macos"], "Codesign and notarize final macOS archive")
     publish_steps = jobs["publish"]["steps"]
 
-    assert linux_sbom["with"]["path"].endswith("-linux-x86_64.tar.gz")
-    assert macos_sbom["with"]["path"].endswith("-macos-arm64.zip")
+    linux_names = [step.get("name") for step in linux_steps]
+    macos_names = [step.get("name") for step in macos_steps]
+    assert linux_names.index("Verify and smoke-test final Linux archive") < linux_names.index(
+        "Extract final Linux archive for SBOM"
+    ) < linux_names.index("Generate final Linux archive SBOM")
+    assert macos_names.index("Verify exact notarized macOS archive") < macos_names.index(
+        "Smoke-test final macOS archive"
+    ) < macos_names.index("Extract final macOS archive for SBOM") < macos_names.index(
+        "Generate final macOS archive SBOM"
+    )
+    assert '"artifacts/$BINARY_NAME-linux-x86_64.tar.gz"' in linux_extract["run"]
+    assert 'sbom_dir="$RUNNER_TEMP/sbom-linux-x86_64"' in linux_extract["run"]
+    assert '"artifacts/$BINARY_NAME-macos-arm64.zip"' in macos_extract["run"]
+    assert 'sbom_dir="$RUNNER_TEMP/sbom-macos-arm64"' in macos_extract["run"]
+    assert linux_sbom["with"]["path"] == "${{ runner.temp }}/sbom-linux-x86_64"
+    assert macos_sbom["with"]["path"] == "${{ runner.temp }}/sbom-macos-arm64"
     assert "--keepParent" not in macos_package["run"]
     assert 'expected_version="${RELEASE_TAG#v}"' in macos_verify["run"]
     assert '"$expected_version"' in macos_verify["run"]
@@ -330,7 +386,7 @@ def test_release_version_setter_does_not_partially_update_metadata(tmp_path, mon
     assert pyproject_file.read_text(encoding="utf-8") == pyproject_original
 
 
-def test_committed_release_metadata_is_0_2_6():
+def test_committed_release_metadata_is_0_2_7():
     pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     project_match = re.search(
         r'^\[project\]\s.*?^version\s*=\s*"([^"]+)"$',
@@ -342,8 +398,8 @@ def test_committed_release_metadata_is_0_2_6():
     namespace: dict[str, object] = {}
     exec((ROOT / "bluearch_core" / "__init__.py").read_text(encoding="utf-8"), namespace)
 
-    assert package_version == "0.2.6"
-    assert namespace["__version__"] == "0.2.6"
+    assert package_version == "0.2.7"
+    assert namespace["__version__"] == "0.2.7"
 
 
 def test_release_shell_scripts_have_valid_bash_syntax():
