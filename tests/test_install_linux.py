@@ -189,6 +189,15 @@ def test_installer_macos_guidance_trusts_only_core_formula_before_install():
     assert installer.index(trust) < installer.index(install)
 
 
+def test_installer_defaults_to_github_releases_and_keeps_mirror_opt_in():
+    installer = INSTALLER.read_text(encoding="utf-8")
+
+    assert 'https://github.com/%s/releases/latest/download' in installer
+    assert 'https://github.com/%s/releases/download/%s' in installer
+    assert 'local dist_base="${BLUEARCH_DIST_BASE_URL:-}"' in installer
+    assert 'BLUEARCH_DIST_BASE_URL:-https://dist.bluearch.io' not in installer
+
+
 @pytest.mark.parametrize("mode", [0o644, 0o600])
 def test_installer_rejects_nonexecutable_public_file(tmp_path, mode):
     result, installed = _run_installer(

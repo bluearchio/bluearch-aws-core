@@ -41,10 +41,15 @@ brew install bluearchio/tap/bluearch-aws-core
 Linux:
 
 ```bash
-curl -fsSL https://dist.bluearch.io/install/bluearch-aws-core.sh | bash
+curl -fsSL https://github.com/bluearchio/bluearch-aws-core/releases/latest/download/install-linux.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 bluearch-aws-core start --daemon
 ```
+
+By default, the installer downloads the verified archive and `SHA256SUMS`
+directly from GitHub Releases. Set `BLUEARCH_CORE_VERSION=vX.Y.Z` for an
+immutable release. `BLUEARCH_DIST_BASE_URL` is supported only when explicitly
+set to an approved mirror base URL.
 
 From source:
 
@@ -145,7 +150,15 @@ gh attestation verify bluearch-aws-core-linux-x86_64.tar.gz --repo bluearchio/bl
 
 For macOS, run the same checksum and attestation checks against `bluearch-aws-core-macos-arm64.zip`.
 
-The release workflow intentionally stops after publishing and attesting verified artifacts. Promote the `bluearch-aws-core` formula separately only after the approved public distribution URL and checksum have been confirmed; the product release workflow does not mutate the tap.
+After publishing the verified GitHub Release, the workflow checks out
+`bluearchio/homebrew-tap` at `main`, uses its `scripts/update_formula.py` to
+generate the immutable GitHub Release URL and exact macOS archive SHA-256, and
+opens or updates `release/bluearch-aws-core-vX.Y.Z`. It requests an automatic
+squash merge, so GitHub merges the formula only after the tap's required pull
+request checks pass. Before creating a release tag, the tap must have auto-merge
+enabled and `main` protected by its required CI checks. Configure
+`HOMEBREW_TAP_TOKEN_2` as a fine-grained token for that tap with Contents and
+Pull requests read/write access.
 
 ## Security And Privacy Defaults
 

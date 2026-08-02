@@ -112,15 +112,69 @@ def test_release_build_includes_pinned_process_identity_runtime():
     assert "--include-package=psutil" in macos_build
 
 
-def test_release_does_not_mutate_the_homebrew_tap():
+def test_release_validates_cross_repo_token_before_publication():
     workflow = _workflow()
-    steps = [step for job in workflow["jobs"].values() for step in job["steps"]]
+    publish_steps = workflow["jobs"]["publish"]["steps"]
+    names = [step.get("name") for step in publish_steps]
+    token_step = _step(workflow["jobs"]["publish"], "Validate Homebrew tap token")
+    gate = token_step["run"]
 
-    assert not any("HOMEBREW_TAP_REPO" in str(value) for value in workflow.get("env", {}).values())
-    assert not any("Update Homebrew formula" == step.get("name") for step in steps)
-    assert not any("Open Homebrew tap pull request" == step.get("name") for step in steps)
-    assert not any(step.get("with", {}).get("repository") == "bluearchio/homebrew-tap" for step in steps)
-    assert any(step.get("name") == "Record Homebrew promotion checkpoint" for step in steps)
+    assert workflow["env"]["HOMEBREW_TAP_REPO"] == "bluearchio/homebrew-tap"
+    assert token_step["env"]["GH_TOKEN"] == "${{ secrets.HOMEBREW_TAP_TOKEN_2 }}"
+    assert names.index("Validate Homebrew tap token") < names.index("Publish release with verified assets")
+    assert '[[ -z "${GH_TOKEN:-}" ]]' in gate
+    assert 'gh api "repos/${HOMEBREW_TAP_REPO}"' in gate
+    assert ".permissions.push // false" in gate
+    assert ".allow_auto_merge // false" in gate
+    assert 'gh pr list --repo "${HOMEBREW_TAP_REPO}"' in gate
+    assert "|| true" not in gate
+
+
+def test_release_updates_formula_from_exact_verified_macos_asset():
+    publish = _workflow()["jobs"]["publish"]
+    checkout = next(step for step in publish["steps"] if step.get("name") == "Checkout Homebrew tap main")
+    update = _step(publish, "Update Homebrew formula from verified asset")["run"]
+
+    assert checkout["with"]["repository"] == "${{ env.HOMEBREW_TAP_REPO }}"
+    assert checkout["with"]["ref"] == "main"
+    assert checkout["with"]["token"] == "${{ secrets.HOMEBREW_TAP_TOKEN_2 }}"
+    assert checkout["with"]["persist-credentials"] == "false"
+    assert 'asset="${BINARY_NAME}-macos-arm64.zip"' in update
+    assert "release-assets/SHA256SUMS" in update
+    assert '"${#checksum_rows[@]}" -ne 1' in update
+    assert 'sha256sum -c -' in update
+    assert "homebrew-tap/scripts/update_formula.py" in update
+    for argument in ("--formula", "--repo", "--version", "--asset", "--sha256", "--binary"):
+        assert argument in update
+
+
+def test_release_pr_is_main_scoped_and_auto_merge_is_conditional():
+    publish = _workflow()["jobs"]["publish"]
+    prepare = _step(publish, "Prepare Homebrew release branch")["run"]
+    pr_step = _step(publish, "Open or update Homebrew tap pull request")
+    commands = pr_step["run"]
+
+    assert pr_step["env"]["GH_TOKEN"] == "${{ secrets.HOMEBREW_TAP_TOKEN_2 }}"
+    assert 'branch="release/${HOMEBREW_FORMULA}-${RELEASE_TAG}"' in prepare
+    assert 'git checkout -B "${branch}" origin/main' in prepare
+    assert 'git push --force-with-lease="refs/heads/${branch}:${remote_sha}" origin "HEAD:refs/heads/${branch}"' in commands
+    assert commands.count('--repo "${HOMEBREW_TAP_REPO}"') >= 4
+    assert commands.count("--base main") >= 2
+    assert commands.count('--head "${branch}"') >= 2
+    assert 'if [[ -n "${pr_number}" ]]' in commands
+    assert 'gh pr merge "${pr_number}"' in commands
+    assert "--auto" in commands
+    assert "--squash" in commands
+    assert "--delete-branch" in commands
+    assert "--admin" not in commands
+    assert 'git push origin main' not in commands
+
+
+def test_release_commands_are_explicitly_repository_scoped():
+    commands = _step(_workflow()["jobs"]["publish"], "Publish release with verified assets")["run"]
+
+    assert commands.count('--repo "$GITHUB_REPOSITORY"') == 3
+    assert 'gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"' in commands
 
 
 @pytest.mark.parametrize(
