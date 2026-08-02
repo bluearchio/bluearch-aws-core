@@ -263,7 +263,13 @@ def test_release_generates_both_sboms_in_a_separate_linux_job():
         "path": "sbom-artifacts/*.cyclonedx.json",
         "if-no-files-found": "error",
     }
+    macos_step_names = [step.get("name") for step in macos_steps]
+    notarize_index = macos_step_names.index("Codesign and notarize final macOS archive")
+    verify_index = macos_step_names.index("Verify exact notarized macOS archive")
+    assert notarize_index < verify_index
     assert "--keepParent" not in macos_package["run"]
+    assert "notarytool submit" in macos_package["run"]
+    assert "--wait" in macos_package["run"]
     assert 'expected_version="${RELEASE_TAG#v}"' in macos_verify["run"]
     assert '"$expected_version"' in macos_verify["run"]
     linux_verify = _step(jobs["linux"], "Verify and smoke-test final Linux archive")["run"]
@@ -487,7 +493,7 @@ def test_release_version_setter_does_not_partially_update_metadata(tmp_path, mon
     assert pyproject_file.read_text(encoding="utf-8") == pyproject_original
 
 
-def test_committed_release_metadata_is_0_2_7():
+def test_committed_release_metadata_is_0_2_8():
     pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     project_match = re.search(
         r'^\[project\]\s.*?^version\s*=\s*"([^"]+)"$',
@@ -499,8 +505,8 @@ def test_committed_release_metadata_is_0_2_7():
     namespace: dict[str, object] = {}
     exec((ROOT / "bluearch_core" / "__init__.py").read_text(encoding="utf-8"), namespace)
 
-    assert package_version == "0.2.7"
-    assert namespace["__version__"] == "0.2.7"
+    assert package_version == "0.2.8"
+    assert namespace["__version__"] == "0.2.8"
 
 
 def test_release_shell_scripts_have_valid_bash_syntax():
@@ -547,3 +553,12 @@ def test_macos_verifier_requires_exact_public_version_output():
     assert 'EXPECTED_VERSION="$3"' in verifier
     assert 'expected_output="$PUBLIC_BINARY_NAME $EXPECTED_VERSION"' in verifier
     assert '[[ "$actual_version" == "$expected_output" ]]' in verifier
+
+
+def test_macos_verifier_checks_standalone_cli_notarization_without_spctl():
+    verifier = (ROOT / "scripts" / "verify_macos_artifact.sh").read_text(encoding="utf-8")
+
+    assert "codesign --verify" in verifier
+    assert "--check-notarization" in verifier
+    assert '-R="notarized"' in verifier
+    assert "spctl --assess" not in verifier
