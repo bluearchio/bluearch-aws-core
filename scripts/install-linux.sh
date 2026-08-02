@@ -7,6 +7,7 @@ BINARY_NAME="bluearch-aws-core"
 ASSET_NAME="bluearch-aws-core-linux-x86_64.tar.gz"
 VERSION="${BLUEARCH_CORE_VERSION:-${BLUEARCH_VERSION:-latest}}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
+TEMP_DIR=""
 
 log() {
   printf '[bluearch] %s\n' "$*"
@@ -49,13 +50,68 @@ verify_checksum() {
   local asset_name="$2"
   local selected_file="$3"
 
-  awk -v asset="$asset_name" '$2 == asset { print }' "$checksums_file" > "$selected_file"
-  if [[ ! -s "$selected_file" ]]; then
-    warn "SHA256SUMS did not contain ${asset_name}; continuing without checksum verification"
-    return
+  local line
+  local digest=""
+  local filename
+  local matching_rows=0
+  [[ -s "$checksums_file" ]] || fail "SHA256SUMS is missing or empty"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ ! "$line" =~ ^([[:xdigit:]]{64})[[:space:]][[:space:]]([^[:space:]]+)$ ]]; then
+      fail "SHA256SUMS contains a malformed record"
+    fi
+    filename="${BASH_REMATCH[2]}"
+    if [[ "$filename" == "$asset_name" ]]; then
+      digest="${BASH_REMATCH[1]}"
+      matching_rows=$((matching_rows + 1))
+    fi
+  done < "$checksums_file"
+  if ((matching_rows != 1)); then
+    fail "SHA256SUMS must contain exactly one record for ${asset_name}; found ${matching_rows}"
   fi
 
+  printf '%s  %s\n' "$digest" "$asset_name" > "$selected_file"
+
   sha256sum -c "$selected_file"
+}
+
+validate_archive_layout() {
+  local archive="$1"
+  local binary_name="$2"
+  local listing_file="$3"
+  local seen_file="${listing_file}.seen"
+  local entry
+  local component
+  local exact_binary_entries=0
+
+  tar -tzf "$archive" > "$listing_file" || fail "Unable to list release archive"
+  [[ -s "$listing_file" ]] || fail "Release archive is empty"
+  : > "$seen_file"
+  while IFS= read -r entry || [[ -n "$entry" ]]; do
+    [[ -n "$entry" ]] || fail "Release archive contains an empty path"
+    [[ "$entry" != /* ]] || fail "Release archive contains an absolute path: ${entry}"
+    IFS='/' read -r -a components <<< "$entry"
+    for component in "${components[@]}"; do
+      [[ "$component" != ".." ]] || fail "Release archive contains path traversal: ${entry}"
+    done
+    if grep -Fqx -- "$entry" "$seen_file"; then
+      fail "Release archive contains a duplicate path: ${entry}"
+    fi
+    printf '%s\n' "$entry" >> "$seen_file"
+    if [[ "$entry" == "$binary_name" ]]; then
+      exact_binary_entries=$((exact_binary_entries + 1))
+    elif [[ "${entry##*/}" == "$binary_name" ]]; then
+      fail "Release archive contains a nested public executable: ${entry}"
+    fi
+  done < "$listing_file"
+  if ((exact_binary_entries != 1)); then
+    fail "Release archive must contain exactly one top-level ${binary_name} executable"
+  fi
+}
+
+cleanup() {
+  if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
+    rm -rf -- "$TEMP_DIR"
+  fi
 }
 
 install_release() {
@@ -69,25 +125,29 @@ install_release() {
 
   base_url="$(release_base_url "$repo" "$version")"
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' EXIT
+  TEMP_DIR="$tmp_dir"
 
   log "Downloading ${app_name} (${version})..."
   download_file "${base_url}/${asset_name}" "${tmp_dir}/${asset_name}"
 
-  if download_file "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"; then
-    (cd "$tmp_dir" && verify_checksum "SHA256SUMS" "$asset_name" "SHA256SUMS.selected")
-  else
-    warn "Could not download SHA256SUMS; continuing without checksum verification"
-  fi
+  download_file "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS"
+  (cd "$tmp_dir" && verify_checksum "SHA256SUMS" "$asset_name" "SHA256SUMS.selected")
+
+  validate_archive_layout \
+    "${tmp_dir}/${asset_name}" \
+    "$binary_name" \
+    "${tmp_dir}/archive.list"
 
   mkdir -p "${tmp_dir}/extract"
-  tar -xzf "${tmp_dir}/${asset_name}" -C "${tmp_dir}/extract"
+  tar -xzf "${tmp_dir}/${asset_name}" \
+    -C "${tmp_dir}/extract" \
+    --no-same-owner \
+    --no-same-permissions \
+    -- "$binary_name"
 
   local extracted_binary="${tmp_dir}/extract/${binary_name}"
-  if [[ ! -f "$extracted_binary" ]]; then
-    extracted_binary="$(find "${tmp_dir}/extract" -type f -name "$binary_name" | head -n 1)"
-  fi
-  [[ -n "${extracted_binary:-}" && -f "$extracted_binary" ]] || fail "Archive did not contain ${binary_name}"
+  [[ -f "$extracted_binary" && ! -L "$extracted_binary" && -x "$extracted_binary" ]] || \
+    fail "Archive did not contain a regular executable ${binary_name}"
 
   mkdir -p "$INSTALL_DIR"
   install -m 0755 "$extracted_binary" "${INSTALL_DIR}/${binary_name}"
@@ -108,6 +168,9 @@ require_command curl
 require_command tar
 require_command sha256sum
 require_command install
+require_command grep
+
+trap cleanup EXIT
 
 install_release "$APP_NAME" "$REPO" "$VERSION" "$ASSET_NAME" "$BINARY_NAME"
 

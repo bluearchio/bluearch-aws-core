@@ -15,15 +15,88 @@ concurrency:
 
 env:
   BINARY_NAME: bluearch-aws-core
-  HOMEBREW_FORMULA: bluearch-aws-core
-  HOMEBREW_TAP_REPO: bluearchio/homebrew-tap
   RELEASE_TAG: ${{ github.ref_name }}
 
 jobs:
-  linux:
-    name: Linux release binary
-    runs-on: ubuntu-22.04
+  verify:
+    name: Verify release tag and source
+    runs-on: ubuntu-24.04
     if: startsWith(github.ref_name, 'v')
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Install test dependencies
+        shell: bash
+        run: |
+          python -m pip install -U pip
+          python -m pip install -e . pytest httpx2 PyYAML
+          python -m pip check
+      - name: Validate tag, committed version, and main SHA
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            echo "::error::Release must run from an immutable tag."
+            exit 1
+          fi
+          VERSION="$(python - <<'PY'
+          import re
+          import tomllib
+          from pathlib import Path
+
+          package_version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          runtime_text = Path("bluearch_core/__init__.py").read_text(encoding="utf-8")
+          runtime_match = re.search(r'^__version__ = "([^"]+)"$', runtime_text, re.MULTILINE)
+          if runtime_match is None:
+              raise SystemExit("Unable to read bluearch_core runtime version")
+          runtime_version = runtime_match.group(1)
+          if package_version != runtime_version:
+              raise SystemExit(f"Version mismatch: package={package_version}, runtime={runtime_version}")
+          print(package_version)
+          PY
+          )"
+          if [[ "${RELEASE_TAG}" != "v${VERSION}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} must equal v${VERSION}."
+            exit 1
+          fi
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          TAG_SHA="$(git rev-parse "${RELEASE_TAG}^{commit}")"
+          MAIN_SHA="$(git rev-parse "origin/main^{commit}")"
+          if [[ "${TAG_SHA}" != "${MAIN_SHA}" ]]; then
+            echo "::error::Tag ${RELEASE_TAG} (${TAG_SHA}) does not point at origin/main (${MAIN_SHA})."
+            exit 1
+          fi
+      - name: Run full test suite
+        run: python -m pytest
+      - name: Compile Python sources
+        run: python -m compileall bluearch_core
+      - name: Validate release shell scripts
+        shell: bash
+        run: >-
+          bash -n scripts/build_nuitka_linux.sh scripts/build_nuitka_macos.sh
+          scripts/install-linux.sh scripts/verify_macos_artifact.sh
+      - name: Validate release workflow schema
+        shell: bash
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$HOME/go/bin/actionlint" .github/workflows/release.yml
+
+  linux:
+    name: Verified Linux release binary
+    runs-on: ubuntu-22.04
+    needs: verify
     permissions:
       contents: read
     steps:
@@ -43,16 +116,36 @@ jobs:
           python -m pip check
       - name: Build Linux binary
         run: bash scripts/build_nuitka_linux.sh
-      - name: Package Linux asset
+      - name: Package final Linux asset
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p artifacts
           tar -C dist -czf "artifacts/$BINARY_NAME-linux-x86_64.tar.gz" "$BINARY_NAME"
           install -m 0755 scripts/install-linux.sh artifacts/install-linux.sh
-      - name: Generate Linux SBOM
+      - name: Verify and smoke-test final Linux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="artifacts/$BINARY_NAME-linux-x86_64.tar.gz"
+          listing="$(tar -tzf "$archive")"
+          if [[ "$listing" != "$BINARY_NAME" ]]; then
+            echo "::error::Linux archive must contain exactly the top-level $BINARY_NAME binary."
+            exit 1
+          fi
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          tar -xzf "$archive" -C "$smoke_dir" --no-same-owner --no-same-permissions
+          test -x "$smoke_dir/$BINARY_NAME"
+          file "$smoke_dir/$BINARY_NAME" | grep -Eq 'ELF 64-bit.*x86-64'
+          expected_version="${RELEASE_TAG#v}"
+          "$smoke_dir/$BINARY_NAME" --version | grep -F "$BINARY_NAME $expected_version"
+          "$smoke_dir/$BINARY_NAME" --help >/dev/null
+          BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
+      - name: Generate final Linux archive SBOM
         uses: anchore/sbom-action@v0.24.0
         with:
-          path: .
+          path: artifacts/${{ env.BINARY_NAME }}-linux-x86_64.tar.gz
           format: cyclonedx-json
           output-file: artifacts/${{ env.BINARY_NAME }}-linux-x86_64.cyclonedx.json
           upload-artifact: false
@@ -64,9 +157,9 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: Signed macOS release binary
+    name: Verified signed macOS release binary
     runs-on: macos-14
-    if: startsWith(github.ref_name, 'v')
+    needs: verify
     permissions:
       contents: read
     steps:
@@ -86,16 +179,6 @@ jobs:
           python -m pip check
       - name: Build unsigned macOS binary
         run: bash scripts/build_nuitka_macos.sh
-      - name: Prepare macOS artifacts directory
-        run: mkdir -p artifacts
-      - name: Generate macOS SBOM
-        uses: anchore/sbom-action@v0.24.0
-        with:
-          path: .
-          format: cyclonedx-json
-          output-file: artifacts/${{ env.BINARY_NAME }}-macos-arm64.cyclonedx.json
-          upload-artifact: false
-          upload-release-assets: false
       - name: Import Apple signing assets
         env:
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 || secrets.APPLE_CERTIFICATE_BASE64 || secrets.MACOS_CERTIFICATE }}
@@ -104,9 +187,9 @@ jobs:
           MACOS_CODESIGN_IDENTITY_SECRET: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         shell: bash
         run: |
+          set -euo pipefail
           for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD; do
             if [[ -z "${!name:-}" ]]; then
               echo "::error::Missing required signing secret: $name"
@@ -147,7 +230,7 @@ jobs:
             echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
             echo "MACOS_CODESIGN_IDENTITY=$identity"
           } >> "$GITHUB_ENV"
-      - name: Codesign and notarize macOS asset
+      - name: Codesign and notarize final macOS archive
         env:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -156,6 +239,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         shell: bash
         run: |
+          set -euo pipefail
           trap 'security delete-keychain "$KEYCHAIN_PATH" || true' EXIT
           if [[ -z "${MACOS_CODESIGN_IDENTITY:-}" ]]; then
             echo "::error::Missing required signing secret: MACOS_CODESIGN_IDENTITY"
@@ -164,7 +248,7 @@ jobs:
           codesign --force --timestamp --options runtime --entitlements entitlements.plist --sign "$MACOS_CODESIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" "dist/$BINARY_NAME"
           codesign --verify --strict --verbose=2 "dist/$BINARY_NAME"
           mkdir -p artifacts
-          ditto -c -k --keepParent "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
+          ditto --norsrc -c -k --keepParent "dist/$BINARY_NAME" "artifacts/$BINARY_NAME-macos-arm64.zip"
           if [[ -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" && -f "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" ]]; then
             xcrun notarytool submit "artifacts/$BINARY_NAME-macos-arm64.zip" \
               --key "$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8" \
@@ -181,8 +265,29 @@ jobs:
             echo "::error::Missing notarization credentials. Configure APPLE_API_KEY_* secrets or APPLE_ID, APPLE_ID_PASSWORD, and APPLE_TEAM_ID."
             exit 1
           fi
-          xcrun stapler staple "artifacts/$BINARY_NAME-macos-arm64.zip" || \
-            echo "::notice::Notarization succeeded; zip stapling is not required for this CLI artifact."
+      - name: Verify exact notarized macOS archive
+        shell: bash
+        run: bash scripts/verify_macos_artifact.sh "artifacts/$BINARY_NAME-macos-arm64.zip" "$BINARY_NAME"
+      - name: Smoke-test final macOS archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$smoke_dir"
+          file "$smoke_dir/$BINARY_NAME" | grep -Eq 'Mach-O 64-bit executable arm64'
+          expected_version="${RELEASE_TAG#v}"
+          "$smoke_dir/$BINARY_NAME" --version | grep -F "$BINARY_NAME $expected_version"
+          "$smoke_dir/$BINARY_NAME" --help >/dev/null
+          BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
+      - name: Generate final macOS archive SBOM
+        uses: anchore/sbom-action@v0.24.0
+        with:
+          path: artifacts/${{ env.BINARY_NAME }}-macos-arm64.zip
+          format: cyclonedx-json
+          output-file: artifacts/${{ env.BINARY_NAME }}-macos-arm64.cyclonedx.json
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
@@ -190,10 +295,9 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish signed release
+    name: Publish verified release artifacts
     runs-on: ubuntu-24.04
-    needs: [linux, macos]
-    if: startsWith(github.ref_name, 'v')
+    needs: [verify, linux, macos]
     permissions:
       contents: write
       attestations: write
@@ -210,87 +314,53 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
-      - name: Generate checksums
+      - name: Validate final release asset set
         shell: bash
         run: |
+          set -euo pipefail
+          expected=(
+            "$BINARY_NAME-linux-x86_64.tar.gz"
+            "$BINARY_NAME-linux-x86_64.cyclonedx.json"
+            "$BINARY_NAME-macos-arm64.zip"
+            "$BINARY_NAME-macos-arm64.cyclonedx.json"
+            "install-linux.sh"
+          )
+          mapfile -t actual < <(find release-assets -maxdepth 1 -type f -printf '%f\n' | sort)
+          mapfile -t wanted < <(printf '%s\n' "${expected[@]}" | sort)
+          if [[ "${actual[*]}" != "${wanted[*]}" ]]; then
+            printf 'Expected assets:\n%s\n' "${wanted[*]}"
+            printf 'Actual assets:\n%s\n' "${actual[*]}"
+            exit 1
+          fi
+      - name: Generate and verify final checksums
+        shell: bash
+        run: |
+          set -euo pipefail
           cd release-assets
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%P\0' | \
             sort -z | xargs -0 sha256sum > SHA256SUMS
-      - name: Generate artifact provenance attestations
+          sha256sum -c SHA256SUMS
+      - name: Generate final artifact provenance attestations
         if: github.event.repository.private == false
         uses: actions/attest@v4
         with:
-          subject-path: release-assets/*
+          subject-checksums: release-assets/SHA256SUMS
       - name: Note skipped artifact attestations
         if: github.event.repository.private
-        run: echo "::notice::Artifact attestations are skipped while this repository is private. They will run for public release tags."
-      - name: Validate Homebrew tap token
-        env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
-        shell: bash
-        run: |
-          if [[ -z "${HOMEBREW_TAP_TOKEN:-}" ]]; then
-            echo "::error::Missing HOMEBREW_TAP_TOKEN_2. Create a fine-grained token scoped to ${HOMEBREW_TAP_REPO} contents and pull requests."
-            exit 1
-          fi
-      - name: Publish draft release with all assets
+        run: echo "::notice::Artifact attestations are skipped while this repository is private."
+      - name: Publish release with verified assets
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          set -euo pipefail
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             echo "::error::Release $RELEASE_TAG already exists. Create a new tag instead of mutating release assets."
             exit 1
           fi
           gh release create "$RELEASE_TAG" release-assets/* --draft --verify-tag --title "$RELEASE_TAG" --generate-notes
           gh release edit "$RELEASE_TAG" --draft=false
-      - name: Checkout Homebrew tap
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ env.HOMEBREW_TAP_REPO }}
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
-          path: homebrew-tap
-          persist-credentials: false
-      - name: Update Homebrew formula
-        shell: bash
-        run: |
-          set -euo pipefail
-          asset="${BINARY_NAME}-macos-arm64.zip"
-          sha256="$(sha256sum "release-assets/${asset}" | awk '{print $1}')"
-          python3 homebrew-tap/scripts/update_formula.py \
-            --formula "homebrew-tap/Formula/${HOMEBREW_FORMULA}.rb" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --version "${RELEASE_TAG}" \
-            --asset "${asset}" \
-            --sha256 "${sha256}" \
-            --binary "${BINARY_NAME}"
-          ruby -c "homebrew-tap/Formula/${HOMEBREW_FORMULA}.rb"
-      - name: Open Homebrew tap pull request
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN_2 }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd homebrew-tap
-          branch="release/${HOMEBREW_FORMULA}-${RELEASE_TAG}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "${branch}"
-          git add "Formula/${HOMEBREW_FORMULA}.rb"
-          if git diff --cached --quiet; then
-            echo "No Homebrew formula changes."
-            exit 0
-          fi
-          git commit -m "chore: update ${HOMEBREW_FORMULA} to ${RELEASE_TAG}"
-          gh auth setup-git -h github.com
-          git push --force-with-lease origin "${branch}"
-          if gh pr list --repo "${HOMEBREW_TAP_REPO}" --head "${branch}" --json number --jq '.[0].number // empty' | grep -q .; then
-            echo "Homebrew tap pull request already exists."
-          else
-            gh pr create \
-              --repo "${HOMEBREW_TAP_REPO}" \
-              --base main \
-              --head "${branch}" \
-              --title "chore: update ${HOMEBREW_FORMULA} to ${RELEASE_TAG}" \
-              --body "Updates ${HOMEBREW_FORMULA} to ${RELEASE_TAG} from ${GITHUB_REPOSITORY}."
-          fi
+      - name: Record Homebrew promotion checkpoint
+        run: >-
+          echo "::notice::Verified release assets are published. Promote the formula only after
+          confirming the approved public distribution URL and checksum; this workflow does not mutate the tap."

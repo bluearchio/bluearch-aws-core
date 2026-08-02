@@ -132,7 +132,7 @@ gh attestation verify bluearch-aws-core-linux-x86_64.tar.gz --repo bluearchio/bl
 
 For macOS, run the same checksum and attestation checks against `bluearch-aws-core-macos-arm64.zip`.
 
-Release workflows also open a pull request against `bluearchio/homebrew-tap` to update `bluearch-aws-core`. Configure `HOMEBREW_TAP_TOKEN_2` before cutting a public tag.
+The release workflow intentionally stops after publishing and attesting verified artifacts. Promote the `bluearch-aws-core` formula separately only after the approved public distribution URL and checksum have been confirmed; the product release workflow does not mutate the tap.
 
 ## Security And Privacy Defaults
 

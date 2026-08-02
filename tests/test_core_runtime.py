@@ -990,6 +990,21 @@ def test_core_start_web_apps_reports_missing_products(tmp_path, monkeypatch):
     )
 
 
+def test_all_product_remediation_uses_formula_specific_trust():
+    _clear_core_modules()
+
+    from bluearch_core import cli
+
+    for spec in cli.WEB_APP_SPECS:
+        formula = spec.commands[0]
+        assert spec.install_command == (
+            f"brew trust --formula bluearchio/tap/{formula} && "
+            f"brew install bluearchio/tap/{formula}"
+        )
+        assert "HOMEBREW_NO_REQUIRE_TAP_TRUST" not in spec.install_command
+        assert "brew trust bluearchio/tap" not in spec.install_command
+
+
 def test_core_stop_web_apps_invokes_product_daemon_stops(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import importlib.util
+import platform
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
+
+
+def _workflow() -> dict:
+    return yaml.load(WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+
+def _needs(job: dict) -> set[str]:
+    value = job.get("needs", [])
+    return {value} if isinstance(value, str) else set(value)
+
+
+def _step(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+def _load_version_setter():
+    path = ROOT / "scripts" / "set_release_version.py"
+    spec = importlib.util.spec_from_file_location("core_release_version", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_release_graph_gates_both_builds_and_publication_on_verification():
+    jobs = _workflow()["jobs"]
+
+    assert _needs(jobs["linux"]) == {"verify"}
+    assert _needs(jobs["macos"]) == {"verify"}
+    assert _needs(jobs["publish"]) == {"verify", "linux", "macos"}
+    assert any(step.get("name") == "Run full test suite" for step in jobs["verify"]["steps"])
+    assert any(step.get("name") == "Validate release workflow schema" for step in jobs["verify"]["steps"])
+
+
+def test_normal_ci_runs_on_dev_before_main_promotion():
+    workflow = yaml.load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+
+    assert set(workflow["on"]["push"]["branches"]) == {"dev", "main"}
+
+
+def test_release_gate_requires_exact_tag_version_and_origin_main_sha():
+    gate = _step(_workflow()["jobs"]["verify"], "Validate tag, committed version, and main SHA")["run"]
+
+    assert "GITHUB_REF_TYPE" in gate
+    assert '"v${VERSION}"' in gate
+    assert "git fetch --no-tags origin main:refs/remotes/origin/main" in gate
+    assert 'git rev-parse "${RELEASE_TAG}^{commit}"' in gate
+    assert 'git rev-parse "origin/main^{commit}"' in gate
+
+
+def test_release_uses_final_archives_for_smoke_sbom_checksum_and_attestation():
+    jobs = _workflow()["jobs"]
+    linux_sbom = _step(jobs["linux"], "Generate final Linux archive SBOM")
+    macos_sbom = _step(jobs["macos"], "Generate final macOS archive SBOM")
+    macos_verify = _step(jobs["macos"], "Verify exact notarized macOS archive")
+    publish_steps = jobs["publish"]["steps"]
+
+    assert linux_sbom["with"]["path"].endswith("-linux-x86_64.tar.gz")
+    assert macos_sbom["with"]["path"].endswith("-macos-arm64.zip")
+    assert macos_verify["run"].startswith("bash scripts/verify_macos_artifact.sh")
+    checksum_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate and verify final checksums")
+    attest_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Generate final artifact provenance attestations")
+    publish_index = next(i for i, step in enumerate(publish_steps) if step.get("name") == "Publish release with verified assets")
+    assert checksum_index < attest_index < publish_index
+    assert publish_steps[attest_index]["with"]["subject-checksums"] == "release-assets/SHA256SUMS"
+
+
+def test_release_does_not_mutate_the_homebrew_tap():
+    workflow = _workflow()
+    steps = [step for job in workflow["jobs"].values() for step in job["steps"]]
+
+    assert not any("HOMEBREW_TAP_REPO" in str(value) for value in workflow.get("env", {}).values())
+    assert not any("Update Homebrew formula" == step.get("name") for step in steps)
+    assert not any("Open Homebrew tap pull request" == step.get("name") for step in steps)
+    assert not any(step.get("with", {}).get("repository") == "bluearchio/homebrew-tap" for step in steps)
+    assert any(step.get("name") == "Record Homebrew promotion checkpoint" for step in steps)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["0.2.6", "v0.2", "v0.2.6-rc1", "ea7d8e5", " latest ", " v0.2.6 ", ""],
+)
+def test_release_version_setter_rejects_nonfinal_tags(value):
+    setter = _load_version_setter()
+
+    with pytest.raises(ValueError):
+        setter.normalize_release_version(value)
+
+
+def test_release_version_setter_writes_bare_matching_metadata(tmp_path, monkeypatch):
+    setter = _load_version_setter()
+    init_file = tmp_path / "__init__.py"
+    pyproject_file = tmp_path / "pyproject.toml"
+    init_file.write_text('__version__ = "0.2.5"\n', encoding="utf-8")
+    pyproject_file.write_text('[project]\nversion = "0.2.5"\n', encoding="utf-8")
+    monkeypatch.setattr(setter, "INIT_FILE", init_file)
+    monkeypatch.setattr(setter, "PYPROJECT_FILE", pyproject_file)
+
+    assert setter.main(["v0.2.6"]) == 0
+    assert init_file.read_text(encoding="utf-8") == '__version__ = "0.2.6"\n'
+    assert pyproject_file.read_text(encoding="utf-8") == '[project]\nversion = "0.2.6"\n'
+
+
+def test_release_version_setter_does_not_partially_update_metadata(tmp_path, monkeypatch):
+    setter = _load_version_setter()
+    init_file = tmp_path / "__init__.py"
+    pyproject_file = tmp_path / "pyproject.toml"
+    init_original = '__version__ = "0.2.5"\n'
+    pyproject_original = '[project]\nversion = "0.2.5"\nversion = "9.9.9"\n'
+    init_file.write_text(init_original, encoding="utf-8")
+    pyproject_file.write_text(pyproject_original, encoding="utf-8")
+    monkeypatch.setattr(setter, "INIT_FILE", init_file)
+    monkeypatch.setattr(setter, "PYPROJECT_FILE", pyproject_file)
+
+    with pytest.raises(SystemExit):
+        setter.main(["v0.2.6"])
+
+    assert init_file.read_text(encoding="utf-8") == init_original
+    assert pyproject_file.read_text(encoding="utf-8") == pyproject_original
+
+
+def test_committed_release_metadata_is_0_2_6():
+    import tomllib
+
+    package_version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    namespace: dict[str, object] = {}
+    exec((ROOT / "bluearch_core" / "__init__.py").read_text(encoding="utf-8"), namespace)
+
+    assert package_version == "0.2.6"
+    assert namespace["__version__"] == "0.2.6"
+
+
+def test_release_shell_scripts_have_valid_bash_syntax():
+    scripts = [
+        ROOT / "scripts" / "build_nuitka_linux.sh",
+        ROOT / "scripts" / "build_nuitka_macos.sh",
+        ROOT / "scripts" / "install-linux.sh",
+        ROOT / "scripts" / "verify_macos_artifact.sh",
+    ]
+
+    result = subprocess.run(["bash", "-n", *map(str, scripts)], text=True, capture_output=True, check=False)
+
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="macOS signature tools are required")
+def test_macos_verifier_rejects_unsigned_final_archive(tmp_path):
+    archive = tmp_path / "bluearch-aws-core-macos-arm64.zip"
+    info = zipfile.ZipInfo("bluearch-aws-core")
+    info.create_system = 3
+    info.external_attr = (0o100755 & 0xFFFF) << 16
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr(info, "#!/bin/sh\nexit 0\n")
+
+    result = subprocess.run(
+        [str(ROOT / "scripts" / "verify_macos_artifact.sh"), str(archive), "bluearch-aws-core"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode != 0
+    assert "not signed" in (result.stdout + result.stderr).lower()
