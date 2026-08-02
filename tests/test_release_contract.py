@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "release.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 DEVELOPMENT_QUALITY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "development-quality.yml"
+SCORECARD_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "scorecard.yml"
 
 
 def _workflow() -> dict:
@@ -54,6 +55,21 @@ def test_normal_ci_runs_on_dev_before_main_promotion():
     workflow = yaml.load(CI_WORKFLOW_PATH.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
 
     assert set(workflow["on"]["push"]["branches"]) == {"dev", "main"}
+
+
+def test_scorecard_write_permissions_are_scoped_to_its_job():
+    workflow = yaml.load(
+        SCORECARD_WORKFLOW_PATH.read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+
+    assert all(permission != "write" for permission in workflow["permissions"].values())
+    assert workflow["jobs"]["scorecard"]["permissions"] == {
+        "actions": "read",
+        "contents": "read",
+        "id-token": "write",
+        "security-events": "write",
+    }
 
 
 def test_release_gate_requires_exact_tag_version_and_origin_main_sha():
