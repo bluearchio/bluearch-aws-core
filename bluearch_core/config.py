@@ -19,6 +19,7 @@ class CorePaths:
     log_dir: Path
     db_path: Path
     pid_path: Path
+    identity_path: Path
     service_token_path: Path
 
     @classmethod
@@ -35,6 +36,7 @@ class CorePaths:
             log_dir=log_dir,
             db_path=db_path,
             pid_path=runtime_dir / "bluearch-aws-core.pid",
+            identity_path=runtime_dir / "bluearch-aws-core.identity.json",
             service_token_path=runtime_dir / "api-token",
         )
 

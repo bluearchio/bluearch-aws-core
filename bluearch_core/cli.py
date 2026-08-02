@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -107,9 +108,12 @@ def start(
         cmd = _daemon_server_command(host, port)
         with log_path.open("ab") as log:
             process = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
-        PATHS.pid_path.write_text(str(process.pid), encoding="utf-8")
-        _wait_for_daemon(process, host, port, log_path)
-        console.print(f"[green]{PUBLIC_CORE_EXECUTABLE}:[/green] http://{host}:{port} (pid {process.pid})")
+        managed = _wait_for_daemon(process, host, port, log_path)
+        _write_managed_core_record(managed)
+        console.print(
+            f"[green]{PUBLIC_CORE_EXECUTABLE}:[/green] "
+            f"http://{host}:{port} (pid {managed.listener.pid})"
+        )
         results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
         _print_web_app_summary(results)
         return
@@ -154,7 +158,7 @@ def stop(
 
     if not _listener_pids(port):
         console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
-        PATHS.pid_path.unlink(missing_ok=True)
+        _unlink_managed_core_record()
         if web_failures:
             raise typer.Exit(1)
         return
@@ -206,20 +210,57 @@ class ProcessSnapshot:
     process: psutil.Process
 
 
-def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
-    """Stop only processes whose command line identifies this public Core."""
-    listener_pids = _listener_pids(target_port)
-    pids = set(listener_pids)
-    pid = _read_pid()
-    if pid:
-        pids.add(pid)
+@dataclass(frozen=True)
+class ProcessIdentity:
+    """Serializable process identity used to reject stale or reused PIDs."""
 
-    stopped = []
-    for pid in sorted(pids):
+    pid: int
+    create_time: float
+    argv: tuple[str, ...]
+    exe: str
+
+
+@dataclass(frozen=True)
+class ManagedCoreProcessRecord:
+    """Listener ownership established from the exact process tree launched by Core."""
+
+    listener: ProcessIdentity
+    launcher: ProcessIdentity
+
+
+def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list[int]:
+    """Stop exact public listeners plus the listener/launcher identities we launched."""
+    record = _read_managed_core_record()
+    listener_pids = sorted(_listener_pids(target_port))
+    managed_listener_pid = record.listener.pid if record else None
+    ordered_pids = list(listener_pids)
+    if managed_listener_pid and managed_listener_pid not in ordered_pids:
+        ordered_pids.append(managed_listener_pid)
+    if record and record.launcher.pid not in ordered_pids:
+        ordered_pids.append(record.launcher.pid)
+    if record is None:
+        legacy_pid = _read_pid()
+        if legacy_pid and legacy_pid not in ordered_pids:
+            ordered_pids.insert(0, legacy_pid)
+
+    stopped: list[int] = []
+    for pid in ordered_pids:
         if pid == os.getpid():
             continue
-        snapshot = _public_core_snapshot(pid)
-        if snapshot is not None and _terminate_process(snapshot):
+        expected = _record_identity_for_pid(record, pid)
+        snapshot = _snapshot_matching_identity(expected) if expected else None
+        if snapshot is None:
+            snapshot = _public_core_snapshot(pid)
+            expected = None
+        if snapshot is None:
+            continue
+        if (
+            record is not None
+            and expected == record.launcher
+            and not _is_bluearch_core_snapshot(snapshot)
+        ):
+            continue
+        if _terminate_process(snapshot, expected_identity=expected):
             stopped.append(pid)
 
     if stopped:
@@ -228,8 +269,11 @@ def _stop_known_core_servers(target_port: int, host: str = DEFAULT_HOST) -> list
             f"{', '.join(map(str, stopped))}[/yellow]"
         )
 
-    if _public_core_snapshot(_read_pid()) is None:
-        PATHS.pid_path.unlink(missing_ok=True)
+    if record is None or (
+        _snapshot_matching_identity(record.listener) is None
+        and _snapshot_matching_identity(record.launcher) is None
+    ):
+        _unlink_managed_core_record()
     return stopped
 
 
@@ -337,8 +381,21 @@ def _public_core_snapshot(pid: int | None) -> ProcessSnapshot | None:
     return snapshot
 
 
-def _revalidate_public_core_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapshot | None:
-    """Fail closed if a PID was reused or its executable identity changed."""
+def _process_identity(snapshot: ProcessSnapshot) -> ProcessIdentity:
+    return ProcessIdentity(
+        pid=snapshot.pid,
+        create_time=snapshot.create_time,
+        argv=snapshot.argv,
+        exe=snapshot.exe,
+    )
+
+
+def _identity_matches_snapshot(identity: ProcessIdentity, snapshot: ProcessSnapshot) -> bool:
+    return identity == _process_identity(snapshot)
+
+
+def _revalidate_process_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapshot | None:
+    """Re-read all identity fields so PID reuse and executable changes fail closed."""
     current = _capture_process_snapshot(snapshot.pid)
     if current is None:
         return None
@@ -346,26 +403,74 @@ def _revalidate_public_core_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapsh
         current.create_time != snapshot.create_time
         or current.argv != snapshot.argv
         or current.exe != snapshot.exe
-        or not _is_bluearch_core_snapshot(current)
     ):
         return None
     return current
 
 
+def _revalidate_public_core_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapshot | None:
+    current = _revalidate_process_snapshot(snapshot)
+    if current is None or not _is_bluearch_core_snapshot(current):
+        return None
+    return current
+
+
+def _snapshot_matching_identity(identity: ProcessIdentity | None) -> ProcessSnapshot | None:
+    if identity is None:
+        return None
+    snapshot = _capture_process_snapshot(identity.pid)
+    if snapshot is None or not _identity_matches_snapshot(identity, snapshot):
+        return None
+    current = _revalidate_process_snapshot(snapshot)
+    if current is None or not _identity_matches_snapshot(identity, current):
+        return None
+    return current
+
+
+def _record_identity_for_pid(
+    record: ManagedCoreProcessRecord | None,
+    pid: int,
+) -> ProcessIdentity | None:
+    if record is None:
+        return None
+    if record.listener.pid == pid:
+        return record.listener
+    if record.launcher.pid == pid:
+        return record.launcher
+    return None
+
+
 def _verified_public_core_listeners(port: int) -> list[ProcessSnapshot]:
+    record = _read_managed_core_record()
     verified: list[ProcessSnapshot] = []
     for pid in sorted(_listener_pids(port)):
-        snapshot = _public_core_snapshot(pid)
+        snapshot = _capture_process_snapshot(pid)
         if snapshot is None:
             continue
-        current = _revalidate_public_core_snapshot(snapshot)
-        if current is not None:
+        current = _revalidate_process_snapshot(snapshot)
+        if current is None:
+            continue
+        managed_identity = _record_identity_for_pid(record, pid)
+        if _is_bluearch_core_snapshot(current) or (
+            record is not None
+            and managed_identity is not None
+            and managed_identity == record.listener
+            and _identity_matches_snapshot(managed_identity, current)
+        ):
             verified.append(current)
     return verified
 
 
-def _terminate_process(snapshot: ProcessSnapshot) -> bool:
-    current = _revalidate_public_core_snapshot(snapshot)
+def _terminate_process(
+    snapshot: ProcessSnapshot,
+    expected_identity: ProcessIdentity | None = None,
+) -> bool:
+    current = _revalidate_process_snapshot(snapshot)
+    if current is not None and expected_identity is not None:
+        if not _identity_matches_snapshot(expected_identity, current):
+            current = None
+    elif current is not None and not _is_bluearch_core_snapshot(current):
+        current = None
     if current is None:
         return False
     try:
@@ -379,7 +484,12 @@ def _terminate_process(snapshot: ProcessSnapshot) -> bool:
     except psutil.TimeoutExpired:
         pass
 
-    current = _revalidate_public_core_snapshot(snapshot)
+    current = _revalidate_process_snapshot(snapshot)
+    if current is not None and expected_identity is not None:
+        if not _identity_matches_snapshot(expected_identity, current):
+            current = None
+    elif current is not None and not _is_bluearch_core_snapshot(current):
+        current = None
     if current is None:
         return False
     try:
@@ -394,33 +504,133 @@ def _terminate_process(snapshot: ProcessSnapshot) -> bool:
         return False
 
 
-def _wait_for_daemon(process: subprocess.Popen, host: str, port: int, log_path: Path) -> None:
+def _is_packaged_public_core_snapshot(snapshot: ProcessSnapshot) -> bool:
+    if not _is_bluearch_core_snapshot(snapshot) or not snapshot.argv:
+        return False
+    return (
+        Path(snapshot.argv[0]).name in PUBLIC_CORE_EXECUTABLE_NAMES
+        and Path(snapshot.exe).name in PUBLIC_CORE_EXECUTABLE_NAMES
+    )
+
+
+def _stable_listener_owned_by_launch(
+    listener_pid: int,
+    launcher: ProcessSnapshot,
+) -> ProcessSnapshot | None:
+    """Verify that a listener is the launched process or a stable onefile descendant."""
+    current_launcher = _revalidate_public_core_snapshot(launcher)
+    if current_launcher is None:
+        return None
+    listener = _capture_process_snapshot(listener_pid)
+    if listener is None:
+        return None
+    listener = _revalidate_process_snapshot(listener)
+    if listener is None:
+        return None
+    if listener.pid == current_launcher.pid:
+        return listener if _is_bluearch_core_snapshot(listener) else None
+    if not (
+        _is_bluearch_core_snapshot(listener)
+        or _is_packaged_public_core_snapshot(current_launcher)
+    ):
+        return None
+    if listener.create_time < current_launcher.create_time:
+        return None
+
+    process = listener.process
+    visited = {listener.pid}
+    for _ in range(64):
+        try:
+            parent_process = process.parent()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            return None
+        if parent_process is None or parent_process.pid in visited:
+            return None
+        visited.add(parent_process.pid)
+        parent = _capture_process_snapshot(parent_process.pid, parent_process)
+        if parent is None:
+            return None
+        parent = _revalidate_process_snapshot(parent)
+        if parent is None:
+            return None
+        if parent.pid == current_launcher.pid:
+            if _process_identity(parent) == _process_identity(current_launcher):
+                return listener
+            return None
+        process = parent.process
+    return None
+
+
+def _owned_listener_snapshots(
+    listener_pids: set[int],
+    launcher: ProcessSnapshot,
+) -> list[ProcessSnapshot]:
+    owned: list[ProcessSnapshot] = []
+    for pid in sorted(listener_pids):
+        listener = _stable_listener_owned_by_launch(pid, launcher)
+        if listener is not None:
+            owned.append(listener)
+    return owned
+
+
+def _stop_launched_core_tree(launcher: ProcessSnapshot, port: int) -> None:
+    for listener in _owned_listener_snapshots(_listener_pids(port), launcher):
+        if listener.pid == launcher.pid:
+            continue
+        _terminate_process(listener, expected_identity=_process_identity(listener))
+    current_launcher = _revalidate_public_core_snapshot(launcher)
+    if current_launcher is not None:
+        _terminate_process(
+            current_launcher,
+            expected_identity=_process_identity(current_launcher),
+        )
+
+
+def _wait_for_daemon(
+    process: subprocess.Popen,
+    host: str,
+    port: int,
+    log_path: Path,
+) -> ManagedCoreProcessRecord:
     url = f"http://{host}:{port}/api/v1/core/health"
+    launcher = _public_core_snapshot(process.pid)
+    if launcher is None:
+        _unlink_managed_core_record()
+        console.print(
+            f"[red]{PUBLIC_CORE_EXECUTABLE} launcher identity could not be verified. "
+            f"See logs: {log_path}[/red]"
+        )
+        raise typer.Exit(1)
     deadline = time.monotonic() + _daemon_ready_timeout_seconds()
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            PATHS.pid_path.unlink(missing_ok=True)
+            _unlink_managed_core_record()
             console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} exited before it became ready. See logs: {log_path}[/red]")
             raise typer.Exit(1)
-        try:
-            response = requests.get(url, timeout=0.2)
-            listener_pids = _listener_pids(port)
-            snapshot = _public_core_snapshot(process.pid)
-            if (
-                process.pid in listener_pids
-                and snapshot is not None
-                and _revalidate_public_core_snapshot(snapshot) is not None
-                and _is_valid_core_health(response.status_code, response.json())
-            ):
-                return
-        except requests.RequestException:
-            pass
+        current_launcher = _revalidate_public_core_snapshot(launcher)
+        if current_launcher is None:
+            _unlink_managed_core_record()
+            console.print(
+                f"[red]{PUBLIC_CORE_EXECUTABLE} launcher identity changed before readiness. "
+                f"See logs: {log_path}[/red]"
+            )
+            raise typer.Exit(1)
+        owned_listeners = _owned_listener_snapshots(_listener_pids(port), current_launcher)
+        if owned_listeners:
+            try:
+                response = requests.get(url, timeout=0.2)
+                if _is_valid_core_health(response.status_code, response.json()):
+                    listener = owned_listeners[0]
+                    return ManagedCoreProcessRecord(
+                        listener=_process_identity(listener),
+                        launcher=_process_identity(current_launcher),
+                    )
+            except requests.RequestException:
+                pass
         time.sleep(DAEMON_READY_POLL_INTERVAL_SECONDS)
 
-    snapshot = _public_core_snapshot(process.pid)
-    if snapshot is not None:
-        _terminate_process(snapshot)
-    PATHS.pid_path.unlink(missing_ok=True)
+    _stop_launched_core_tree(launcher, port)
+    _unlink_managed_core_record()
     console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} did not become ready on {url}. See logs: {log_path}[/red]")
     raise typer.Exit(1)
 
@@ -1191,13 +1401,103 @@ def _csv(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _identity_payload(identity: ProcessIdentity) -> dict[str, object]:
+    return {
+        "pid": identity.pid,
+        "create_time": identity.create_time,
+        "argv": list(identity.argv),
+        "exe": identity.exe,
+    }
+
+
+def _identity_from_payload(value: object) -> ProcessIdentity | None:
+    if not isinstance(value, dict):
+        return None
+    pid = value.get("pid")
+    create_time = value.get("create_time")
+    argv = value.get("argv")
+    exe = value.get("exe")
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 0
+        or not isinstance(create_time, (int, float))
+        or isinstance(create_time, bool)
+        or create_time <= 0
+        or not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(item, str) and item for item in argv)
+        or not isinstance(exe, str)
+        or not exe
+    ):
+        return None
+    return ProcessIdentity(
+        pid=pid,
+        create_time=float(create_time),
+        argv=tuple(argv),
+        exe=exe,
+    )
+
+
+def _write_managed_core_record(record: ManagedCoreProcessRecord) -> None:
+    payload = {
+        "schema": 1,
+        "listener": _identity_payload(record.listener),
+        "launcher": _identity_payload(record.launcher),
+    }
+    identity_temporary = PATHS.identity_path.with_name(
+        f".{PATHS.identity_path.name}.{os.getpid()}.tmp"
+    )
+    pid_temporary = PATHS.pid_path.with_name(f".{PATHS.pid_path.name}.{os.getpid()}.tmp")
+    try:
+        identity_temporary.write_text(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        identity_temporary.chmod(0o600)
+        pid_temporary.write_text(str(record.listener.pid), encoding="utf-8")
+        pid_temporary.chmod(0o600)
+        identity_temporary.replace(PATHS.identity_path)
+        pid_temporary.replace(PATHS.pid_path)
+    finally:
+        identity_temporary.unlink(missing_ok=True)
+        pid_temporary.unlink(missing_ok=True)
+
+
+def _read_managed_core_record() -> ManagedCoreProcessRecord | None:
+    try:
+        raw = PATHS.identity_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return None
+    if len(raw) > 65536:
+        return None
+    try:
+        payload = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != 1:
+        return None
+    listener = _identity_from_payload(payload.get("listener"))
+    launcher = _identity_from_payload(payload.get("launcher"))
+    if listener is None or launcher is None:
+        return None
+    if _read_pid() != listener.pid:
+        return None
+    return ManagedCoreProcessRecord(listener=listener, launcher=launcher)
+
+
 def _read_pid() -> int | None:
     if not PATHS.pid_path.exists():
         return None
     try:
         return int(PATHS.pid_path.read_text(encoding="utf-8").strip())
-    except ValueError:
+    except (OSError, UnicodeError, ValueError):
         return None
+
+
+def _unlink_managed_core_record() -> None:
+    PATHS.pid_path.unlink(missing_ok=True)
+    PATHS.identity_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
