@@ -55,8 +55,15 @@ WEB_APP_STOP_TIMEOUT_ENV = "BLUEARCH_CORE_WEB_APP_STOP_TIMEOUT_SECONDS"
 PUBLIC_CORE_EXECUTABLE = "bluearch-aws-core"
 PUBLIC_CORE_LOG_NAME = "bluearch-aws-core.log"
 PUBLIC_CORE_EXECUTABLE_NAMES = frozenset({PUBLIC_CORE_EXECUTABLE, f"{PUBLIC_CORE_EXECUTABLE}.bin"})
+LEGACY_CORE_EXECUTABLE = "bluearch-core.bin"
+LEGACY_CORE_MIGRATABLE_VERSIONS = frozenset({"0.2.5"})
+LEGACY_CORE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _LIFECYCLE_MUTEX = threading.RLock()
 _LIFECYCLE_STATE = threading.local()
+
+
+class PublicLauncherResolutionError(RuntimeError):
+    """Raised when a packaged daemon cannot pin its exact public onefile launcher."""
 
 
 def _open_lifecycle_lock() -> int:
@@ -161,10 +168,22 @@ def start(
     """Start the local BlueArch Core API."""
     PATHS.ensure()
     configure_tls_ca_bundle()
+    daemon_command: list[str] | None = None
+    if daemon:
+        try:
+            daemon_command = _daemon_server_command(host, port)
+        except PublicLauncherResolutionError as exc:
+            console.print(
+                f"[red]{PUBLIC_CORE_EXECUTABLE} could not verify its installed public launcher.[/red]"
+            )
+            console.print(f"[dim]{exc}[/dim]")
+            raise typer.Exit(1) from exc
     managed: ManagedCoreProcessRecord | None = None
+    web_results: list[WebAppStartResult] | None = None
     try:
         with _core_lifecycle_lock():
             _stop_known_core_servers(port, host)
+            _migrate_legacy_core_server(port, host)
             if not _is_port_available(host, port):
                 console.print(
                     f"[red]Port {port} is already in use by a process that was not "
@@ -179,16 +198,27 @@ def start(
             migrate_database(import_legacy=True)
             if daemon:
                 log_path = PATHS.log_dir / PUBLIC_CORE_LOG_NAME
-                cmd = _daemon_server_command(host, port)
+                if daemon_command is None:
+                    raise PublicLauncherResolutionError(
+                        "Daemon launcher preflight did not return a command."
+                    )
                 with log_path.open("ab") as log:
                     process = subprocess.Popen(
-                        cmd,
+                        daemon_command,
                         stdout=log,
                         stderr=log,
                         start_new_session=True,
                     )
                 managed = _wait_for_daemon(process, host, port, log_path)
                 _write_managed_core_record(managed)
+                # Keep Core replacement and dashboard startup in one serialized
+                # lifecycle transaction. Otherwise concurrent starts can replace
+                # the just-launched Core and start the same dashboards twice.
+                web_results = _start_web_apps(
+                    selection=web_apps,
+                    host=web_host,
+                    core_url=_core_url_for_web_apps(host, port),
+                )
     except PermissionError as exc:
         console.print(f"[red]{PUBLIC_CORE_EXECUTABLE} could not update its local runtime files.[/red]")
         console.print(f"[dim]{exc}[/dim]")
@@ -199,8 +229,7 @@ def start(
             f"[green]{PUBLIC_CORE_EXECUTABLE}:[/green] "
             f"http://{host}:{port} (pid {managed.listener.pid})"
         )
-        results = _start_web_apps(selection=web_apps, host=web_host, core_url=_core_url_for_web_apps(host, port))
-        _print_web_app_summary(results)
+        _print_web_app_summary(web_results or [])
         return
     uvicorn.run("bluearch_core.app:app", host=host, port=port, proxy_headers=True)
 
@@ -233,22 +262,18 @@ def stop(
 ):
     """Stop the daemon and product web dashboard daemons."""
     PATHS.ensure()
-    web_failures = _stop_web_apps(selection=web_apps)
+    stopped: list[int] = []
+    web_failures = 0
     try:
         with _core_lifecycle_lock():
-            stopped = _stop_known_core_servers(port, host)
-            if stopped:
-                console.print(f"[green]Stopped {PUBLIC_CORE_EXECUTABLE}.[/green]")
-                if web_failures:
-                    raise typer.Exit(1)
-                return
-
-            if not _listener_pids(port):
-                console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
+            stopped.extend(_stop_known_core_servers(port, host))
+            stopped.extend(_migrate_legacy_core_server(port, host))
+            listener_remaining = bool(_listener_pids(port))
+            if not listener_remaining:
                 _unlink_managed_core_record()
-                if web_failures:
-                    raise typer.Exit(1)
-                return
+                # Serialize dashboard shutdown with Core stop/start so a
+                # concurrent start cannot recreate dashboards mid-stop.
+                web_failures = _stop_web_apps(selection=web_apps)
     except PermissionError as exc:
         console.print(
             f"[red]{PUBLIC_CORE_EXECUTABLE} could not inspect its local runtime files.[/red]"
@@ -256,12 +281,20 @@ def stop(
         console.print(f"[dim]{exc}[/dim]")
         raise typer.Exit(1) from exc
 
-    console.print(
-        f"[red]Port {port} is in use, but its listener was not verified as "
-        f"{PUBLIC_CORE_EXECUTABLE} and was not stopped.[/red]"
-    )
-    console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
-    raise typer.Exit(1)
+    if listener_remaining:
+        console.print(
+            f"[red]Port {port} is in use, but its listener was not verified as "
+            f"{PUBLIC_CORE_EXECUTABLE} or a migratable legacy Core and was not stopped.[/red]"
+        )
+        console.print(f"[dim]Inspect it with: lsof -nP -iTCP:{port} -sTCP:LISTEN[/dim]")
+        raise typer.Exit(1)
+
+    if stopped:
+        console.print(f"[green]Stopped {PUBLIC_CORE_EXECUTABLE}.[/green]")
+    else:
+        console.print(f"[yellow]{PUBLIC_CORE_EXECUTABLE} is not running.[/yellow]")
+    if web_failures:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -312,6 +345,7 @@ class ProcessSnapshot:
     argv: tuple[str, ...]
     exe: str
     process: psutil.Process
+    uid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -449,12 +483,19 @@ def _capture_process_snapshot(pid: int | None, process: psutil.Process | None = 
     try:
         process = process or psutil.Process(pid)
         with process.oneshot():
+            uid: int | None = None
+            if hasattr(os, "getuid"):
+                try:
+                    uid = int(process.uids().real)
+                except (psutil.AccessDenied, AttributeError, OSError, TypeError, ValueError):
+                    uid = None
             return ProcessSnapshot(
                 pid=process.pid,
                 create_time=process.create_time(),
                 argv=tuple(process.cmdline()),
                 exe=process.exe(),
                 process=process,
+                uid=uid,
             )
     except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
         return None
@@ -501,6 +542,268 @@ def _public_core_snapshot(pid: int | None) -> ProcessSnapshot | None:
     return snapshot
 
 
+def _lexical_absolute_path(value: str | Path) -> Path:
+    """Normalize an absolute path without resolving symlinks."""
+    return Path(os.path.abspath(os.fspath(Path(value).expanduser())))
+
+
+def _canonicalize_path_ancestors(value: str | Path) -> Path | None:
+    """Resolve existing ancestor symlinks while preserving the final path component."""
+    lexical_path = _lexical_absolute_path(value)
+    try:
+        canonical_parent = lexical_path.parent.resolve(strict=True)
+    except OSError:
+        return None
+    return canonical_parent / lexical_path.name
+
+
+def _legacy_core_executable_path() -> Path:
+    return _lexical_absolute_path(PATHS.home / "bin" / LEGACY_CORE_EXECUTABLE)
+
+
+def _read_safe_legacy_pid_metadata() -> tuple[int, os.stat_result] | None:
+    """Read legacy PID metadata without following links or trusting unsafe modes."""
+    path = PATHS.legacy_pid_path
+    flags = os.O_RDONLY
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            return None
+        if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(metadata.st_mode) & 0o022:
+            return None
+        if metadata.st_size <= 0 or metadata.st_size > 64:
+            return None
+        raw_pid = os.read(descriptor, 65).decode("utf-8").strip()
+        recorded_pid = int(raw_pid)
+        if recorded_pid <= 0:
+            return None
+        return recorded_pid, metadata
+    except (OSError, UnicodeError, ValueError):
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _has_safe_legacy_executable_evidence(path: Path, pid: int) -> bool:
+    """Accept the exact file, or matching safe PID metadata after brew cleanup."""
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        pid_metadata = _read_safe_legacy_pid_metadata()
+        return pid_metadata is not None and pid_metadata[0] == pid
+    except OSError:
+        return False
+    if not stat.S_ISREG(metadata.st_mode):
+        return False
+    if hasattr(os, "getuid") and metadata.st_uid != os.getuid():
+        return False
+    if stat.S_IMODE(metadata.st_mode) & 0o022:
+        return False
+    return os.access(path, os.X_OK)
+
+
+def _legacy_core_command_host(
+    snapshot: ProcessSnapshot,
+    target_port: int,
+) -> str | None:
+    """Return the loopback host only for the exact 0.2.5 packaged daemon command."""
+    expected_executable = _legacy_core_executable_path()
+    snapshot_executable = _lexical_absolute_path(snapshot.exe)
+    invoked_executable = (
+        _lexical_absolute_path(snapshot.argv[0]) if snapshot.argv else None
+    )
+    canonical_expected = _canonicalize_path_ancestors(expected_executable)
+    canonical_snapshot = _canonicalize_path_ancestors(snapshot_executable)
+    canonical_invoked = (
+        _canonicalize_path_ancestors(invoked_executable)
+        if invoked_executable is not None
+        else None
+    )
+    if (
+        snapshot_executable.name != LEGACY_CORE_EXECUTABLE
+        or invoked_executable is None
+        or invoked_executable.name != LEGACY_CORE_EXECUTABLE
+        or canonical_expected is None
+        or canonical_snapshot != canonical_expected
+        or canonical_invoked != canonical_expected
+        or not _has_safe_legacy_executable_evidence(expected_executable, snapshot.pid)
+    ):
+        return None
+    if hasattr(os, "getuid") and snapshot.uid != os.getuid():
+        return None
+    arguments = snapshot.argv[1:]
+    if len(arguments) != 5:
+        return None
+    command, host_option, host, port_option, raw_port = arguments
+    if (
+        command != "run-server"
+        or host_option != "--host"
+        or host not in LEGACY_CORE_LOOPBACK_HOSTS
+        or port_option != "--port"
+        or raw_port != str(target_port)
+    ):
+        return None
+    return host
+
+
+def _is_exact_legacy_core_snapshot(
+    snapshot: ProcessSnapshot,
+    target_port: int,
+) -> bool:
+    return _legacy_core_command_host(snapshot, target_port) is not None
+
+
+def _legacy_core_health_matches(snapshot: ProcessSnapshot, target_port: int) -> bool:
+    host = _legacy_core_command_host(snapshot, target_port)
+    if host is None:
+        return False
+    url_host = f"[{host}]" if ":" in host else host
+    try:
+        response = requests.get(
+            f"http://{url_host}:{target_port}/api/v1/core/health",
+            timeout=0.3,
+        )
+        payload = response.json()
+    except (requests.RequestException, TypeError, ValueError):
+        return False
+    if not _is_valid_core_health(response.status_code, payload):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    payload_port = payload.get("port")
+    return (
+        str(payload.get("version", "")) in LEGACY_CORE_MIGRATABLE_VERSIONS
+        and str(payload.get("host", "")) in LEGACY_CORE_LOOPBACK_HOSTS
+        and isinstance(payload_port, int)
+        and not isinstance(payload_port, bool)
+        and payload_port == target_port
+    )
+
+
+def _migratable_legacy_core_snapshot_locked(
+    target_port: int,
+) -> ProcessSnapshot | None:
+    listener_pids = sorted(_listener_pids(target_port))
+    if len(listener_pids) != 1:
+        return None
+    snapshot = _capture_process_snapshot(listener_pids[0])
+    if snapshot is None or not _is_exact_legacy_core_snapshot(snapshot, target_port):
+        return None
+    current = _revalidate_process_snapshot(snapshot)
+    if current is None or not _is_exact_legacy_core_snapshot(current, target_port):
+        return None
+    if not _legacy_core_health_matches(current, target_port):
+        return None
+    return current
+
+
+def _classify_core_listener(
+    target_port: int = DEFAULT_PORT,
+    host: str = DEFAULT_HOST,
+) -> Literal["stopped", "managed", "migratable-legacy", "unknown"]:
+    """Classify the listener without signalling or executing any discovered process."""
+    del host
+    with _core_lifecycle_lock():
+        if not _listener_pids(target_port):
+            return "stopped"
+        if _verified_public_core_listeners_locked(target_port):
+            return "managed"
+        if _migratable_legacy_core_snapshot_locked(target_port) is not None:
+            return "migratable-legacy"
+        return "unknown"
+
+
+def _terminate_legacy_core_process_locked(
+    snapshot: ProcessSnapshot,
+    target_port: int,
+) -> bool:
+    """Signal an already-running 0.2.5 daemon after exact identity revalidation."""
+    expected_identity = _process_identity(snapshot)
+    if _listener_pids(target_port) != {snapshot.pid}:
+        return False
+    current = _revalidate_process_snapshot(snapshot)
+    if (
+        current is None
+        or not _identity_matches_snapshot(expected_identity, current)
+        or not _is_exact_legacy_core_snapshot(current, target_port)
+    ):
+        return False
+    try:
+        current.process.send_signal(signal.SIGTERM)
+        current.process.wait(timeout=5)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+    except psutil.TimeoutExpired:
+        pass
+
+    current = _revalidate_process_snapshot(snapshot)
+    if (
+        current is None
+        or not _identity_matches_snapshot(expected_identity, current)
+        or not _is_exact_legacy_core_snapshot(current, target_port)
+    ):
+        return False
+    try:
+        current.process.send_signal(signal.SIGKILL)
+        current.process.wait(timeout=5)
+        return True
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.AccessDenied, psutil.ZombieProcess, psutil.TimeoutExpired):
+        return False
+
+
+def _unlink_safe_legacy_pid(migrated_pid: int) -> None:
+    """Remove only current-user-owned legacy PID metadata tied to the handoff."""
+    path = PATHS.legacy_pid_path
+    pid_metadata = _read_safe_legacy_pid_metadata()
+    if pid_metadata is None:
+        return
+    recorded_pid, metadata = pid_metadata
+    if recorded_pid != migrated_pid:
+        return
+    try:
+        current = path.lstat()
+    except OSError:
+        return
+    if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+        return
+    path.unlink(missing_ok=True)
+
+
+def _migrate_legacy_core_server(
+    target_port: int,
+    host: str = DEFAULT_HOST,
+) -> list[int]:
+    """Perform the narrow 0.2.5-to-public-runtime handoff without executing legacy code."""
+    del host
+    with _core_lifecycle_lock():
+        snapshot = _migratable_legacy_core_snapshot_locked(target_port)
+        if snapshot is None:
+            return []
+        if not _terminate_legacy_core_process_locked(snapshot, target_port):
+            return []
+        _unlink_safe_legacy_pid(snapshot.pid)
+        console.print(
+            f"[yellow]Stopped migratable BlueArch Core {next(iter(LEGACY_CORE_MIGRATABLE_VERSIONS))} "
+            f"process: {snapshot.pid}[/yellow]"
+        )
+        return [snapshot.pid]
+
+
 def _process_identity(snapshot: ProcessSnapshot) -> ProcessIdentity:
     return ProcessIdentity(
         pid=snapshot.pid,
@@ -523,6 +826,7 @@ def _revalidate_process_snapshot(snapshot: ProcessSnapshot) -> ProcessSnapshot |
         current.create_time != snapshot.create_time
         or current.argv != snapshot.argv
         or current.exe != snapshot.exe
+        or current.uid != snapshot.uid
     ):
         return None
     return current
@@ -795,8 +1099,14 @@ def _daemon_ready_timeout_seconds() -> float:
 
 def _daemon_server_command(host: str, port: int) -> list[str]:
     if _is_packaged_runtime():
+        public_launcher = _resolve_packaged_public_launcher()
+        if public_launcher is None:
+            raise PublicLauncherResolutionError(
+                "Refusing to spawn the extracted onefile payload or an unverified command. "
+                f"Reinstall {PUBLIC_CORE_EXECUTABLE} and invoke it by its exact public name."
+            )
         return [
-            sys.executable,
+            public_launcher,
             "run-server",
             "--host",
             host,
@@ -814,6 +1124,77 @@ def _daemon_server_command(host: str, port: int) -> list[str]:
         str(port),
         "--proxy-headers",
     ]
+
+
+def _pin_public_outer_launcher(value: str | Path | None) -> str | None:
+    """Return the immutable public onefile target, rejecting aliases and writable targets."""
+    if not value:
+        return None
+    candidate = Path(value).expanduser()
+    if candidate.name != PUBLIC_CORE_EXECUTABLE:
+        return None
+    if not candidate.is_absolute():
+        resolved_from_path = shutil.which(os.fspath(candidate))
+        if not resolved_from_path:
+            return None
+        candidate = Path(resolved_from_path)
+    if candidate.name != PUBLIC_CORE_EXECUTABLE:
+        return None
+    try:
+        target = candidate.resolve(strict=True)
+        metadata = target.lstat()
+    except OSError:
+        return None
+    if (
+        target.name != PUBLIC_CORE_EXECUTABLE
+        or not stat.S_ISREG(metadata.st_mode)
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+        or not os.access(target, os.X_OK)
+    ):
+        return None
+    return str(target)
+
+
+def _current_public_outer_launcher() -> str | None:
+    """Pin the live Nuitka supervisor which owns the current extracted CLI payload."""
+    try:
+        current = psutil.Process(os.getpid())
+        parent = current.parent()
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return None
+    if parent is None:
+        return None
+    snapshot = _capture_process_snapshot(parent.pid, parent)
+    if snapshot is None or not snapshot.argv:
+        return None
+    invoked = _pin_public_outer_launcher(snapshot.argv[0])
+    executable = _pin_public_outer_launcher(snapshot.exe)
+    if invoked is None or executable is None or invoked != executable:
+        return None
+    return executable
+
+
+def _resolve_packaged_public_launcher() -> str | None:
+    """Resolve the outer onefile launcher without ever falling back to its `.bin` payload."""
+    if not sys.argv:
+        return None
+    invoked_name = Path(sys.argv[0]).name
+    live_supervisor = _current_public_outer_launcher()
+    if invoked_name == f"{PUBLIC_CORE_EXECUTABLE}.bin":
+        return live_supervisor
+    if invoked_name != PUBLIC_CORE_EXECUTABLE:
+        return None
+
+    invoked_launcher = _pin_public_outer_launcher(sys.argv[0])
+    if invoked_launcher is None:
+        return None
+    if Path(sys.argv[0]).is_absolute():
+        if live_supervisor is not None and live_supervisor != invoked_launcher:
+            return None
+        return invoked_launcher
+    if live_supervisor is None or live_supervisor != invoked_launcher:
+        return None
+    return invoked_launcher
 
 
 def _is_packaged_runtime() -> bool:
@@ -1282,9 +1663,11 @@ def doctor():
     PATHS.ensure()
     initialize_database()
     token = ensure_service_token()
+    listener_classification = _classify_core_listener(DEFAULT_PORT, DEFAULT_HOST)
     console.print("[green]Core directories ready.[/green]")
     console.print(f"DB: {PATHS.db_path}")
     console.print(f"Service token: {PATHS.service_token_path} ({len(token)} chars)")
+    console.print(f"Runtime listener: {listener_classification}")
 
 
 @setup_app.command("validate")

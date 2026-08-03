@@ -184,22 +184,98 @@ def test_tls_ca_bundle_is_persisted_for_daemon_child(tmp_path, monkeypatch):
     assert os.environ["SSL_CERT_FILE"] == str(target)
 
 
-def test_daemon_server_command_uses_internal_entrypoint_for_packaged_runtime(monkeypatch):
+def test_daemon_server_command_respawns_exact_public_outer_launcher_for_packaged_runtime(
+    tmp_path, monkeypatch
+):
     _clear_core_modules()
 
     from bluearch_core import cli
 
-    monkeypatch.setattr(cli.sys, "executable", "/tmp/bluearch-aws-core.bin")
+    outer_launcher = tmp_path / "Cellar" / "bluearch-aws-core" / "0.2.9" / "bin" / "bluearch-aws-core"
+    outer_launcher.parent.mkdir(parents=True)
+    outer_launcher.write_text("onefile launcher", encoding="utf-8")
+    outer_launcher.chmod(0o700)
+    extracted_payload = (
+        tmp_path
+        / "bluearch-aws-core_4242_1720000000_123456"
+        / "bluearch-aws-core.bin"
+    )
+    monkeypatch.setattr(cli.sys, "executable", str(extracted_payload))
+    monkeypatch.setattr(cli.sys, "argv", [str(outer_launcher), "start", "--daemon"])
     monkeypatch.setattr(cli.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(cli, "_current_public_outer_launcher", lambda: str(outer_launcher))
 
     assert cli._daemon_server_command("127.0.0.1", 8099) == [
-        "/tmp/bluearch-aws-core.bin",
+        str(outer_launcher),
         "run-server",
         "--host",
         "127.0.0.1",
         "--port",
         "8099",
     ]
+
+
+def test_packaged_launcher_pins_exact_homebrew_argv0_target(tmp_path, monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    target = tmp_path / "Cellar" / "bluearch-aws-core" / "0.2.9" / "bin" / "bluearch-aws-core"
+    target.parent.mkdir(parents=True)
+    target.write_text("onefile launcher", encoding="utf-8")
+    target.chmod(0o700)
+    public_link = tmp_path / "bin" / "bluearch-aws-core"
+    public_link.parent.mkdir()
+    public_link.symlink_to(target)
+    monkeypatch.setattr(cli.sys, "argv", [str(public_link), "start", "--daemon"])
+    monkeypatch.setattr(cli, "_current_public_outer_launcher", lambda: str(target))
+
+    assert cli._resolve_packaged_public_launcher() == str(target)
+
+
+def test_packaged_launcher_fails_closed_on_path_supervisor_conflict(tmp_path, monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    formula = tmp_path / "formula" / "bluearch-aws-core"
+    conflict = tmp_path / "conflict" / "bluearch-aws-core"
+    for executable in (formula, conflict):
+        executable.parent.mkdir()
+        executable.write_text("onefile launcher", encoding="utf-8")
+        executable.chmod(0o700)
+    monkeypatch.setattr(
+        cli.sys,
+        "executable",
+        str(
+            tmp_path
+            / "bluearch-aws-core_500_1720000001_123456"
+            / "bluearch-aws-core.bin"
+        ),
+    )
+    monkeypatch.setattr(cli.sys, "argv", ["bluearch-aws-core", "start", "--daemon"])
+    monkeypatch.setattr(cli.shutil, "which", lambda command: str(conflict))
+    monkeypatch.setattr(cli, "_current_public_outer_launcher", lambda: str(formula))
+
+    assert cli._resolve_packaged_public_launcher() is None
+    with pytest.raises(cli.PublicLauncherResolutionError):
+        cli._daemon_server_command("127.0.0.1", 8099)
+
+
+def test_packaged_launcher_never_falls_back_to_extracted_payload(tmp_path, monkeypatch):
+    _clear_core_modules()
+    from bluearch_core import cli
+
+    extracted_payload = (
+        tmp_path
+        / "bluearch-aws-core_600_1720000002_123456"
+        / "bluearch-aws-core.bin"
+    )
+    monkeypatch.setattr(cli.sys, "executable", str(extracted_payload))
+    monkeypatch.setattr(cli.sys, "argv", [str(extracted_payload), "start", "--daemon"])
+    monkeypatch.setattr(cli, "_current_public_outer_launcher", lambda: None)
+
+    assert cli._resolve_packaged_public_launcher() is None
+    with pytest.raises(cli.PublicLauncherResolutionError):
+        cli._daemon_server_command("127.0.0.1", 8099)
 
 
 def test_legacy_core_executable_is_not_treated_as_public_packaged_runtime(monkeypatch):
@@ -613,7 +689,15 @@ def test_status_does_not_query_or_report_unverified_listener(tmp_path, monkeypat
     assert "API: unverified listener (not queried)" in result.output
 
 
-def _fake_core_snapshot(cli, pid=54310, argv=None, exe=None, create_time=100.0, process=None):
+def _fake_core_snapshot(
+    cli,
+    pid=54310,
+    argv=None,
+    exe=None,
+    create_time=100.0,
+    process=None,
+    uid=None,
+):
     argv = tuple(argv or ("/opt/homebrew/bin/bluearch-aws-core", "run-server"))
     exe = exe or argv[0]
     return cli.ProcessSnapshot(
@@ -622,7 +706,320 @@ def _fake_core_snapshot(cli, pid=54310, argv=None, exe=None, create_time=100.0, 
         argv=argv,
         exe=exe,
         process=process or object(),
+        uid=os.getuid() if uid is None and hasattr(os, "getuid") else uid,
     )
+
+
+class _LegacyCoreProcess:
+    def __init__(self):
+        self.signals = []
+
+    def send_signal(self, value):
+        self.signals.append(value)
+
+    def wait(self, timeout):
+        return 0
+
+
+class _LegacyCoreHealthResponse:
+    status_code = 200
+
+    @staticmethod
+    def json():
+        return {
+            "service": "bluearch-core",
+            "status": "ok",
+            "version": "0.2.5",
+            "host": "127.0.0.1",
+            "port": 8094,
+        }
+
+
+def _legacy_core_snapshot(cli, home, *, process=None, **overrides):
+    executable = home / "bin" / "bluearch-core.bin"
+    executable.parent.mkdir(parents=True, exist_ok=True)
+    executable.write_text("legacy packaged runtime", encoding="utf-8")
+    executable.chmod(0o700)
+    values = {
+        "pid": 777,
+        "argv": (
+            str(executable),
+            "run-server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8094",
+        ),
+        "exe": str(executable),
+        "create_time": 100.0,
+        "process": process or _LegacyCoreProcess(),
+    }
+    values.update(overrides)
+    return _fake_core_snapshot(cli, **values)
+
+
+def test_legacy_v025_handoff_is_migration_only_and_cleans_matching_pid_metadata(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, home, process=process)
+    PATHS.legacy_pid_path.write_text(str(snapshot.pid), encoding="utf-8")
+    running = {snapshot.pid}
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: set(running))
+    monkeypatch.setattr(
+        cli,
+        "_capture_process_snapshot",
+        lambda pid, process=None: snapshot if pid in running else None,
+    )
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: _LegacyCoreHealthResponse())
+
+    assert cli._classify_core_listener(8094) == "migratable-legacy"
+    assert cli._migrate_legacy_core_server(8094) == [snapshot.pid]
+    assert process.signals == [cli.signal.SIGTERM]
+    assert not PATHS.legacy_pid_path.exists()
+    assert cli._is_bluearch_core_snapshot(snapshot) is False
+
+
+@pytest.mark.parametrize(
+    ("override", "health_payload"),
+    [
+        ({"exe": "/tmp/bluearch-core.bin"}, None),
+        ({"argv": ("{exe}", "run-server", "--host", "0.0.0.0", "--port", "8094")}, None),
+        ({"argv": ("{exe}", "run-server", "--host", "127.0.0.1", "--port", "8095")}, None),
+        ({"uid": -1}, None),
+        ({}, {"service": "bluearch-core", "status": "ok", "version": "0.2.4", "host": "127.0.0.1", "port": 8094}),
+        ({}, {"service": "not-bluearch-core", "status": "ok", "version": "0.2.5", "host": "127.0.0.1", "port": 8094}),
+    ],
+)
+def test_legacy_handoff_rejects_nonexact_identity_or_health(
+    tmp_path, monkeypatch, override, health_payload
+):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, home, process=process)
+    executable = snapshot.exe
+    normalized_override = {
+        key: tuple(executable if item == "{exe}" else item for item in value)
+        if key == "argv"
+        else value
+        for key, value in override.items()
+    }
+    snapshot = _legacy_core_snapshot(
+        cli,
+        home,
+        process=process,
+        **normalized_override,
+    )
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return health_payload or _LegacyCoreHealthResponse.json()
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {snapshot.pid})
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: snapshot)
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: Response())
+
+    assert cli._classify_core_listener(8094) == "unknown"
+    assert cli._migrate_legacy_core_server(8094) == []
+    assert process.signals == []
+
+
+def test_legacy_handoff_revalidates_process_identity_before_signal(tmp_path, monkeypatch):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+
+    process = _LegacyCoreProcess()
+    original = _legacy_core_snapshot(cli, home, process=process, create_time=100.0)
+    reused = _legacy_core_snapshot(cli, home, process=process, create_time=101.0)
+    snapshots = iter([original, original, reused])
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {original.pid})
+    monkeypatch.setattr(
+        cli,
+        "_capture_process_snapshot",
+        lambda pid, process=None: next(snapshots),
+    )
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: _LegacyCoreHealthResponse())
+
+    assert cli._migrate_legacy_core_server(8094) == []
+    assert process.signals == []
+
+
+def test_legacy_handoff_preserves_nonmatching_pid_metadata(tmp_path, monkeypatch):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    snapshot = _legacy_core_snapshot(cli, home)
+    PATHS.legacy_pid_path.write_text("999", encoding="utf-8")
+
+    cli._unlink_safe_legacy_pid(snapshot.pid)
+
+    assert PATHS.legacy_pid_path.read_text(encoding="utf-8") == "999"
+
+
+def test_legacy_handoff_never_follows_pid_metadata_symlink(tmp_path, monkeypatch):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    sentinel = tmp_path / "sentinel.pid"
+    sentinel.write_text("777", encoding="utf-8")
+    PATHS.legacy_pid_path.symlink_to(sentinel)
+
+    cli._unlink_safe_legacy_pid(777)
+
+    assert PATHS.legacy_pid_path.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == "777"
+
+
+@pytest.mark.parametrize(
+    ("pid_contents", "pid_mode", "expected_classification"),
+    [
+        ("777", 0o600, "migratable-legacy"),
+        (None, None, "unknown"),
+        ("778", 0o600, "unknown"),
+        ("777", 0o666, "unknown"),
+    ],
+)
+def test_deleted_legacy_binary_requires_exact_safe_pid_metadata(
+    tmp_path,
+    monkeypatch,
+    pid_contents,
+    pid_mode,
+    expected_classification,
+):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    PATHS.ensure()
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, home, process=process)
+    Path(snapshot.exe).unlink()
+    if pid_contents is not None:
+        PATHS.legacy_pid_path.write_text(pid_contents, encoding="utf-8")
+        PATHS.legacy_pid_path.chmod(pid_mode)
+
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {snapshot.pid})
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: snapshot)
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: _LegacyCoreHealthResponse())
+
+    assert cli._classify_core_listener(8094) == expected_classification
+    stopped = cli._migrate_legacy_core_server(8094)
+
+    if expected_classification == "migratable-legacy":
+        assert stopped == [snapshot.pid]
+        assert process.signals == [cli.signal.SIGTERM]
+        assert not PATHS.legacy_pid_path.exists()
+    else:
+        assert stopped == []
+        assert process.signals == []
+
+
+@pytest.mark.parametrize("unsafe_mode", [0o720, 0o702])
+def test_existing_legacy_binary_rejects_group_or_world_writable_mode(
+    tmp_path,
+    monkeypatch,
+    unsafe_mode,
+):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, home, process=process)
+    Path(snapshot.exe).chmod(unsafe_mode)
+    health_queries = []
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {snapshot.pid})
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: snapshot)
+    monkeypatch.setattr(
+        cli.requests,
+        "get",
+        lambda url, timeout: health_queries.append(url) or _LegacyCoreHealthResponse(),
+    )
+
+    assert cli._classify_core_listener(8094) == "unknown"
+    assert cli._migrate_legacy_core_server(8094) == []
+    assert process.signals == []
+    assert health_queries == []
+
+
+def test_legacy_handoff_normalizes_only_executable_ancestor_symlinks(
+    tmp_path,
+    monkeypatch,
+):
+    _clear_core_modules()
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    alias_parent = tmp_path / "alias-parent"
+    alias_parent.symlink_to(real_parent, target_is_directory=True)
+    configured_home = alias_parent / "home"
+    actual_home = real_parent / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(configured_home))
+    from bluearch_core import cli
+
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, actual_home, process=process)
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {snapshot.pid})
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: snapshot)
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: _LegacyCoreHealthResponse())
+
+    assert cli._classify_core_listener(8094) == "migratable-legacy"
+    assert cli._migrate_legacy_core_server(8094) == [snapshot.pid]
+    assert process.signals == [cli.signal.SIGTERM]
+
+
+def test_legacy_handoff_rejects_symlink_as_final_executable(tmp_path, monkeypatch):
+    _clear_core_modules()
+    home = tmp_path / "home"
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(home))
+    from bluearch_core import cli
+
+    process = _LegacyCoreProcess()
+    snapshot = _legacy_core_snapshot(cli, home, process=process)
+    expected_executable = Path(snapshot.exe)
+    real_executable = expected_executable.with_name("legacy-real.bin")
+    expected_executable.replace(real_executable)
+    expected_executable.symlink_to(real_executable)
+    health_queries = []
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {snapshot.pid})
+    monkeypatch.setattr(cli, "_capture_process_snapshot", lambda pid, process=None: snapshot)
+    monkeypatch.setattr(
+        cli.requests,
+        "get",
+        lambda url, timeout: health_queries.append(url) or _LegacyCoreHealthResponse(),
+    )
+
+    assert cli._classify_core_listener(8094) == "unknown"
+    assert cli._migrate_legacy_core_server(8094) == []
+    assert process.signals == []
+    assert health_queries == []
 
 
 def test_core_process_detection_accepts_packaged_run_server(monkeypatch):
@@ -808,6 +1205,71 @@ def test_wait_for_daemon_accepts_only_listener_child_owned_by_onefile_tree(
     assert record.listener.exe.endswith("onefile-payload")
     assert record.launcher.pid == 100
     assert requests_seen == ["http://127.0.0.1:8094/api/v1/core/health"]
+
+
+def test_unique_onefile_supervisor_owns_listener_after_extraction_path_cleanup(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    from bluearch_core import cli
+    from bluearch_core.config import PATHS
+
+    launcher_process = _FakeTreeProcess(300)
+    listener_process = _FakeTreeProcess(301, launcher_process)
+    outer_launcher = "/opt/homebrew/Cellar/bluearch-aws-core/0.2.9/bin/bluearch-aws-core"
+    extracted_payload = str(
+        tmp_path
+        / "bluearch-aws-core_300_1720000003_123456"
+        / "bluearch-aws-core.bin"
+    )
+    launcher = _fake_core_snapshot(
+        cli,
+        pid=300,
+        argv=(outer_launcher, "run-server", "--host", "127.0.0.1", "--port", "8094"),
+        exe=outer_launcher,
+        create_time=300.0,
+        process=launcher_process,
+    )
+    listener = _fake_core_snapshot(
+        cli,
+        pid=301,
+        argv=(extracted_payload, "run-server", "--host", "127.0.0.1", "--port", "8094"),
+        exe=extracted_payload,
+        create_time=301.0,
+        process=listener_process,
+    )
+    snapshots = {300: launcher, 301: listener}
+    monkeypatch.setattr(
+        cli,
+        "_capture_process_snapshot",
+        lambda pid, process=None: snapshots.get(pid),
+    )
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {301})
+
+    class Process:
+        pid = 300
+
+        @staticmethod
+        def poll():
+            return None
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"service": "bluearch-core", "status": "ok"}
+
+    monkeypatch.setattr(cli.requests, "get", lambda url, timeout: Response())
+    record = cli._wait_for_daemon(Process(), "127.0.0.1", 8094, tmp_path / "core.log")
+    PATHS.ensure()
+    cli._write_managed_core_record(record)
+
+    assert record.launcher.exe == outer_launcher
+    assert record.listener.exe == extracted_payload
+    assert not Path(extracted_payload).exists()
+    assert [item.pid for item in cli._verified_public_core_listeners(8094)] == [301]
 
 
 def test_wait_for_daemon_never_accepts_or_health_checks_unrelated_listener(
@@ -1720,6 +2182,7 @@ def test_core_runtime_uses_public_pid_and_log_names(tmp_path, monkeypatch):
     from bluearch_core.config import PATHS
 
     assert PATHS.pid_path.name == "bluearch-aws-core.pid"
+    assert PATHS.legacy_pid_path.name == "bluearch-core.pid"
     assert PATHS.identity_path.name == "bluearch-aws-core.identity.json"
     assert cli.PUBLIC_CORE_LOG_NAME == "bluearch-aws-core.log"
     assert PATHS.db_path.name == "core.db"
@@ -1795,7 +2258,7 @@ def test_core_stop_web_apps_times_out_blocked_product(tmp_path, monkeypatch):
     ]
 
 
-def test_core_stop_stops_product_daemons_before_core(tmp_path, monkeypatch):
+def test_core_stop_verifies_and_stops_core_before_product_daemons(tmp_path, monkeypatch):
     _clear_core_modules()
     monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
@@ -1814,10 +2277,203 @@ def test_core_stop_stops_product_daemons_before_core(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "_stop_web_apps", fake_stop_web_apps)
     monkeypatch.setattr(cli, "_stop_known_core_servers", fake_stop_core)
+    monkeypatch.setattr(cli, "_migrate_legacy_core_server", lambda port, host: [])
 
     cli.stop(host="127.0.0.1", port=8094, web_apps="all")
 
-    assert calls == [("web", "all"), ("core", 8094, "127.0.0.1")]
+    assert calls == [("core", 8094, "127.0.0.1"), ("web", "all")]
+
+
+def test_daemon_start_keeps_web_orchestration_inside_lifecycle_lock(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from bluearch_core import cli
+
+    state = {"depth": 0, "web_calls": 0}
+
+    class TrackingLock:
+        def __enter__(self):
+            state["depth"] += 1
+
+        def __exit__(self, exc_type, exc, traceback):
+            state["depth"] -= 1
+
+    class Managed:
+        class Listener:
+            pid = 4321
+
+        listener = Listener()
+
+    monkeypatch.setattr(cli, "_core_lifecycle_lock", TrackingLock)
+    monkeypatch.setattr(cli, "configure_tls_ca_bundle", lambda: None)
+    monkeypatch.setattr(cli, "_daemon_server_command", lambda host, port: ["core"])
+    monkeypatch.setattr(cli, "_stop_known_core_servers", lambda port, host: [])
+    monkeypatch.setattr(cli, "_migrate_legacy_core_server", lambda port, host: [])
+    monkeypatch.setattr(cli, "_is_port_available", lambda host, port: True)
+    monkeypatch.setattr(cli, "ensure_service_token", lambda: "token")
+    monkeypatch.setattr(cli, "migrate_database", lambda import_legacy: None)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda *args, **kwargs: object())
+    monkeypatch.setattr(cli, "_wait_for_daemon", lambda *args: Managed())
+    monkeypatch.setattr(cli, "_write_managed_core_record", lambda record: None)
+
+    def fake_start_web_apps(**kwargs):
+        assert state["depth"] > 0
+        state["web_calls"] += 1
+        return []
+
+    monkeypatch.setattr(cli, "_start_web_apps", fake_start_web_apps)
+
+    cli.start(
+        host="127.0.0.1",
+        port=8094,
+        daemon=True,
+        web_apps="all",
+        web_host="127.0.0.1",
+    )
+
+    assert state == {"depth": 0, "web_calls": 1}
+
+
+def test_stop_keeps_web_orchestration_inside_lifecycle_lock(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from bluearch_core import cli
+
+    state = {"depth": 0, "web_calls": 0}
+
+    class TrackingLock:
+        def __enter__(self):
+            state["depth"] += 1
+
+        def __exit__(self, exc_type, exc, traceback):
+            state["depth"] -= 1
+
+    monkeypatch.setattr(cli, "_core_lifecycle_lock", TrackingLock)
+    monkeypatch.setattr(cli, "_stop_known_core_servers", lambda port, host: [123])
+    monkeypatch.setattr(cli, "_migrate_legacy_core_server", lambda port, host: [])
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: set())
+    monkeypatch.setattr(cli, "_unlink_managed_core_record", lambda: None)
+
+    def fake_stop_web_apps(selection):
+        assert state["depth"] > 0
+        state["web_calls"] += 1
+        return 0
+
+    monkeypatch.setattr(cli, "_stop_web_apps", fake_stop_web_apps)
+
+    cli.stop(host="127.0.0.1", port=8094, web_apps="all")
+
+    assert state == {"depth": 0, "web_calls": 1}
+
+
+def test_core_start_attempts_public_then_legacy_handoff_before_port_preflight(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from typer.testing import CliRunner
+    from bluearch_core import cli
+
+    calls = []
+    monkeypatch.setattr(cli, "configure_tls_ca_bundle", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "_stop_known_core_servers",
+        lambda port, host: calls.append(("public", port, host)) or [],
+    )
+    monkeypatch.setattr(
+        cli,
+        "_migrate_legacy_core_server",
+        lambda port, host: calls.append(("legacy", port, host)) or [777],
+    )
+    monkeypatch.setattr(
+        cli,
+        "_is_port_available",
+        lambda host, port: calls.append(("port", port, host)) or False,
+    )
+
+    result = CliRunner().invoke(cli.app, ["start", "--daemon"])
+
+    assert result.exit_code == 1
+    assert calls == [
+        ("public", 8094, "127.0.0.1"),
+        ("legacy", 8094, "127.0.0.1"),
+        ("port", 8094, "127.0.0.1"),
+    ]
+
+
+def test_core_stop_uses_legacy_handoff_before_stopping_product_daemons(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from bluearch_core import cli
+
+    calls = []
+    monkeypatch.setattr(cli, "_stop_known_core_servers", lambda port, host: [])
+    monkeypatch.setattr(
+        cli,
+        "_migrate_legacy_core_server",
+        lambda port, host: calls.append(("legacy", port, host)) or [777],
+    )
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: set())
+    monkeypatch.setattr(
+        cli,
+        "_stop_web_apps",
+        lambda selection: calls.append(("web", selection)) or 0,
+    )
+
+    cli.stop(host="127.0.0.1", port=8094, web_apps="all")
+
+    assert calls == [("legacy", 8094, "127.0.0.1"), ("web", "all")]
+
+
+def test_core_stop_keeps_product_daemons_running_when_core_listener_is_uncontrollable(
+    tmp_path, monkeypatch
+):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from bluearch_core import cli
+
+    web_stops = []
+    monkeypatch.setattr(cli, "_stop_known_core_servers", lambda port, host: [])
+    monkeypatch.setattr(cli, "_migrate_legacy_core_server", lambda port, host: [])
+    monkeypatch.setattr(cli, "_listener_pids", lambda port: {999})
+    monkeypatch.setattr(
+        cli,
+        "_stop_web_apps",
+        lambda selection: web_stops.append(selection) or 0,
+    )
+
+    with pytest.raises(cli.typer.Exit) as exc:
+        cli.stop(host="127.0.0.1", port=8094, web_apps="all")
+
+    assert exc.value.exit_code == 1
+    assert web_stops == []
+
+
+def test_doctor_reports_migratable_legacy_listener(tmp_path, monkeypatch):
+    _clear_core_modules()
+    monkeypatch.setenv("BLUEARCH_CORE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BLUEARCH_CORE_DB_PATH", str(tmp_path / "home" / "data" / "core.db"))
+    from typer.testing import CliRunner
+    from bluearch_core import cli
+
+    monkeypatch.setattr(cli, "initialize_database", lambda: None)
+    monkeypatch.setattr(cli, "ensure_service_token", lambda: "token")
+    monkeypatch.setattr(cli, "_classify_core_listener", lambda port, host: "migratable-legacy")
+
+    result = CliRunner().invoke(cli.app, ["doctor"])
+
+    assert result.exit_code == 0
+    assert "Runtime listener: migratable-legacy" in result.output
 
 
 def test_template_registry_serves_known_template(tmp_path, monkeypatch):
