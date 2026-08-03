@@ -238,7 +238,7 @@ jobs:
           fi
           "$smoke_dir/$BINARY_NAME" --help >/dev/null
           BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-x86_64
           path: artifacts/*
@@ -582,7 +582,7 @@ jobs:
             echo "::error::Port $test_port still has a listener after candidate stop."
             exit 1
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: artifacts/*
@@ -641,7 +641,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - name: Upload release SBOMs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-sboms
           path: sbom-artifacts/*.cyclonedx.json
