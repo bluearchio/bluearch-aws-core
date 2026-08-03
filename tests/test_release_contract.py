@@ -293,6 +293,69 @@ def test_release_build_includes_pinned_process_identity_runtime():
     assert "--include-package=psutil" in macos_build
 
 
+@pytest.mark.parametrize(
+    "script_name",
+    ["build_nuitka_linux.sh", "build_nuitka_macos.sh"],
+)
+def test_onefile_runtime_uses_unique_product_specific_system_temp_directory(script_name):
+    build_script = (ROOT / "scripts" / script_name).read_text(encoding="utf-8")
+
+    assert 'if [ -z "${ONEFILE_TEMPDIR:-}" ]; then' in build_script
+    assert 'ONEFILE_TEMPDIR="{TEMP}/bluearch-aws-core_{PID}_{TIME}"' in build_script
+    assert '--onefile-tempdir-spec="$ONEFILE_TEMPDIR"' in build_script
+    assert "{HOME}/.bluearch-aws-core/bin" not in build_script
+
+
+def test_macos_release_runs_pinned_v025_brownfield_handoff():
+    macos = _workflow()["jobs"]["macos"]
+    names = [step.get("name") for step in macos["steps"]]
+    brownfield = _step(macos, "Brownfield smoke-test v0.2.5 daemon handoff")["run"]
+
+    assert names.index("Verify exact notarized macOS archive") < names.index(
+        "Brownfield smoke-test v0.2.5 daemon handoff"
+    )
+    assert 'legacy_version="0.2.5"' in brownfield
+    assert (
+        'legacy_sha256="783493fdcd18ac0a27c06a37b96ab90cd2c35e64a027f02d26d05910b86121fd"'
+        in brownfield
+    )
+    assert "releases/download/v${legacy_version}/bluearch-aws-core-macos-arm64.zip" in brownfield
+    assert '[[ "$("$legacy_binary" --version)" == "bluearch-core $legacy_version" ]]' in brownfield
+    assert 'ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$candidate_dir"' in brownfield
+    assert '"$legacy_binary" start --daemon --port "$test_port" --web-apps none' in brownfield
+    assert '"$candidate_binary" start --daemon --port "$test_port" --web-apps none' in brownfield
+    assert 'legacy_pid_file="$core_home/runtime/bluearch-core.pid"' in brownfield
+    assert 'candidate_pid_file="$core_home/runtime/bluearch-aws-core.pid"' in brownfield
+    assert '[[ "$candidate_health_version" == "${RELEASE_TAG#v}" ]]' in brownfield
+    assert '"$candidate_binary" stop --port "$test_port" --web-apps none' in brownfield
+
+
+def test_macos_release_runs_pinned_v028_handoff_and_serialized_candidate_restart():
+    macos = _workflow()["jobs"]["macos"]
+    names = [step.get("name") for step in macos["steps"]]
+    step_name = "Public-runtime smoke-test v0.2.8 handoff and serialized restart"
+    runtime_gate = _step(macos, step_name)["run"]
+
+    assert names.index("Brownfield smoke-test v0.2.5 daemon handoff") < names.index(
+        step_name
+    )
+    assert 'previous_version="0.2.8"' in runtime_gate
+    assert (
+        'previous_sha256="3b997ba0d314c1a711a06cf3c864756646be6292edb6d44837e76cbebedc509b"'
+        in runtime_gate
+    )
+    assert "releases/download/v${previous_version}/bluearch-aws-core-macos-arm64.zip" in runtime_gate
+    assert 'rm -rf "$previous_dir"' in runtime_gate
+    assert runtime_gate.count(
+        '"$candidate_binary" start --daemon --port "$test_port" --web-apps none'
+    ) >= 4
+    assert 'first_start_pid="$!"' in runtime_gate
+    assert 'second_start_pid="$!"' in runtime_gate
+    assert '[[ "$listener_count" == "1" ]]' in runtime_gate
+    assert '[[ "$final_health_version" == "${RELEASE_TAG#v}" ]]' in runtime_gate
+    assert '"$candidate_binary" stop --port "$test_port" --web-apps none' in runtime_gate
+
+
 def test_secure_compatible_build_toolchain_is_pinned_across_build_and_audit():
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     workflow = yaml.load(
@@ -493,7 +556,7 @@ def test_release_version_setter_does_not_partially_update_metadata(tmp_path, mon
     assert pyproject_file.read_text(encoding="utf-8") == pyproject_original
 
 
-def test_committed_release_metadata_is_0_2_8():
+def test_committed_release_metadata_is_0_2_9():
     pyproject_text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
     project_match = re.search(
         r'^\[project\]\s.*?^version\s*=\s*"([^"]+)"$',
@@ -505,8 +568,8 @@ def test_committed_release_metadata_is_0_2_8():
     namespace: dict[str, object] = {}
     exec((ROOT / "bluearch_core" / "__init__.py").read_text(encoding="utf-8"), namespace)
 
-    assert package_version == "0.2.8"
-    assert namespace["__version__"] == "0.2.8"
+    assert package_version == "0.2.9"
+    assert namespace["__version__"] == "0.2.9"
 
 
 def test_release_shell_scripts_have_valid_bash_syntax():
