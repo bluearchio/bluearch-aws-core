@@ -373,6 +373,215 @@ jobs:
           [[ "$("$smoke_dir/$BINARY_NAME" --version)" == "$BINARY_NAME $expected_version" ]]
           "$smoke_dir/$BINARY_NAME" --help >/dev/null
           BLUEARCH_CORE_HOME="$smoke_dir/home" "$smoke_dir/$BINARY_NAME" status >/dev/null
+      - name: Brownfield smoke-test v0.2.5 daemon handoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          legacy_version="0.2.5"
+          legacy_sha256="783493fdcd18ac0a27c06a37b96ab90cd2c35e64a027f02d26d05910b86121fd"
+          test_port="18094"
+          brownfield_dir="$(mktemp -d)"
+          brownfield_home="$brownfield_dir/home"
+          core_home="$brownfield_home/.bluearch-core"
+          legacy_dir="$brownfield_dir/legacy"
+          candidate_dir="$brownfield_dir/candidate"
+          legacy_archive="$brownfield_dir/bluearch-aws-core-v${legacy_version}-macos-arm64.zip"
+          legacy_binary="$legacy_dir/$BINARY_NAME"
+          candidate_binary="$candidate_dir/$BINARY_NAME"
+
+          cleanup() {
+            if [[ -x "$candidate_binary" ]]; then
+              HOME="$brownfield_home" BLUEARCH_CORE_HOME="$core_home" \
+                "$candidate_binary" stop --port "$test_port" --web-apps none \
+                >/dev/null 2>&1 || true
+            fi
+            if [[ -x "$legacy_binary" ]]; then
+              HOME="$brownfield_home" BLUEARCH_CORE_HOME="$core_home" \
+                "$legacy_binary" stop --port "$test_port" --web-apps none \
+                >/dev/null 2>&1 || true
+            fi
+            rm -rf "$brownfield_dir"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$brownfield_home" "$legacy_dir" "$candidate_dir"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/bluearchio/bluearch-aws-core/releases/download/v${legacy_version}/bluearch-aws-core-macos-arm64.zip" \
+            --output "$legacy_archive"
+          actual_legacy_sha256="$(shasum -a 256 "$legacy_archive" | awk '{print $1}')"
+          [[ "$actual_legacy_sha256" == "$legacy_sha256" ]]
+          ditto -x -k "$legacy_archive" "$legacy_dir"
+          ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$candidate_dir"
+          [[ "$("$legacy_binary" --version)" == "bluearch-core $legacy_version" ]]
+
+          HOME="$brownfield_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$legacy_binary" start --daemon --port "$test_port" --web-apps none
+          legacy_pid_file="$core_home/runtime/bluearch-core.pid"
+          test -f "$legacy_pid_file"
+          legacy_pid="$(tr -d '[:space:]' < "$legacy_pid_file")"
+          [[ "$legacy_pid" =~ ^[0-9]+$ ]]
+          kill -0 "$legacy_pid"
+          legacy_health_version="$(
+            curl --fail --silent --show-error \
+              "http://127.0.0.1:${test_port}/api/v1/core/health" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+          )"
+          [[ "$legacy_health_version" == "$legacy_version" ]]
+
+          HOME="$brownfield_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" start --daemon --port "$test_port" --web-apps none
+          test ! -e "$legacy_pid_file"
+          candidate_pid_file="$core_home/runtime/bluearch-aws-core.pid"
+          test -f "$candidate_pid_file"
+          candidate_pid="$(tr -d '[:space:]' < "$candidate_pid_file")"
+          [[ "$candidate_pid" =~ ^[0-9]+$ ]]
+          [[ "$candidate_pid" != "$legacy_pid" ]]
+          kill -0 "$candidate_pid"
+          if kill -0 "$legacy_pid" 2>/dev/null; then
+            echo "::error::Legacy Core PID $legacy_pid survived the candidate handoff."
+            exit 1
+          fi
+          candidate_health_version="$(
+            curl --fail --silent --show-error \
+              "http://127.0.0.1:${test_port}/api/v1/core/health" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+          )"
+          [[ "$candidate_health_version" == "${RELEASE_TAG#v}" ]]
+
+          HOME="$brownfield_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" stop --port "$test_port" --web-apps none
+          if kill -0 "$candidate_pid" 2>/dev/null; then
+            echo "::error::Candidate Core PID $candidate_pid survived stop."
+            exit 1
+          fi
+      - name: Public-runtime smoke-test v0.2.8 handoff and serialized restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          previous_version="0.2.8"
+          previous_sha256="3b997ba0d314c1a711a06cf3c864756646be6292edb6d44837e76cbebedc509b"
+          test_port="18095"
+          runtime_dir="$(mktemp -d)"
+          runtime_home="$runtime_dir/home"
+          core_home="$runtime_home/.bluearch-core"
+          previous_dir="$runtime_dir/previous"
+          candidate_dir="$runtime_dir/candidate"
+          previous_archive="$runtime_dir/bluearch-aws-core-v${previous_version}-macos-arm64.zip"
+          previous_binary="$previous_dir/$BINARY_NAME"
+          candidate_binary="$candidate_dir/$BINARY_NAME"
+          candidate_pid_file="$core_home/runtime/bluearch-aws-core.pid"
+
+          cleanup() {
+            if [[ -x "$candidate_binary" ]]; then
+              HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+                "$candidate_binary" stop --port "$test_port" --web-apps none \
+                >/dev/null 2>&1 || true
+            fi
+            rm -rf "$runtime_dir"
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$runtime_home" "$previous_dir" "$candidate_dir"
+          curl --fail --location --silent --show-error --retry 3 \
+            "https://github.com/bluearchio/bluearch-aws-core/releases/download/v${previous_version}/bluearch-aws-core-macos-arm64.zip" \
+            --output "$previous_archive"
+          actual_previous_sha256="$(shasum -a 256 "$previous_archive" | awk '{print $1}')"
+          [[ "$actual_previous_sha256" == "$previous_sha256" ]]
+          ditto -x -k "$previous_archive" "$previous_dir"
+          ditto -x -k "artifacts/$BINARY_NAME-macos-arm64.zip" "$candidate_dir"
+          [[ "$("$previous_binary" --version)" == "$BINARY_NAME $previous_version" ]]
+
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$previous_binary" start --daemon --port "$test_port" --web-apps none
+          test -f "$candidate_pid_file"
+          previous_pid="$(tr -d '[:space:]' < "$candidate_pid_file")"
+          [[ "$previous_pid" =~ ^[0-9]+$ ]]
+          kill -0 "$previous_pid"
+          previous_health_version="$(
+            curl --fail --silent --show-error \
+              "http://127.0.0.1:${test_port}/api/v1/core/health" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+          )"
+          [[ "$previous_health_version" == "$previous_version" ]]
+
+          # Match a Homebrew upgrade: the old Cellar binary disappears while
+          # its daemon is still running.
+          rm -rf "$previous_dir"
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" start --daemon --port "$test_port" --web-apps none
+          candidate_pid="$(tr -d '[:space:]' < "$candidate_pid_file")"
+          [[ "$candidate_pid" =~ ^[0-9]+$ ]]
+          [[ "$candidate_pid" != "$previous_pid" ]]
+          kill -0 "$candidate_pid"
+          if kill -0 "$previous_pid" 2>/dev/null; then
+            echo "::error::Core v${previous_version} PID $previous_pid survived the candidate handoff."
+            exit 1
+          fi
+
+          # A same-version restart exercises the unique onefile extraction
+          # path used by future upgrades.
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" start --daemon --port "$test_port" --web-apps none
+          restarted_pid="$(tr -d '[:space:]' < "$candidate_pid_file")"
+          [[ "$restarted_pid" =~ ^[0-9]+$ ]]
+          [[ "$restarted_pid" != "$candidate_pid" ]]
+          kill -0 "$restarted_pid"
+          if kill -0 "$candidate_pid" 2>/dev/null; then
+            echo "::error::Previous candidate PID $candidate_pid survived same-version restart."
+            exit 1
+          fi
+
+          # Two simultaneous starts must serialize and leave exactly one
+          # healthy listener plus one current identity record.
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" start --daemon --port "$test_port" --web-apps none \
+            >"$runtime_dir/concurrent-start-1.log" 2>&1 &
+          first_start_pid="$!"
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" start --daemon --port "$test_port" --web-apps none \
+            >"$runtime_dir/concurrent-start-2.log" 2>&1 &
+          second_start_pid="$!"
+          if ! wait "$first_start_pid"; then
+            cat "$runtime_dir/concurrent-start-1.log"
+            exit 1
+          fi
+          if ! wait "$second_start_pid"; then
+            cat "$runtime_dir/concurrent-start-2.log"
+            exit 1
+          fi
+
+          final_pid="$(tr -d '[:space:]' < "$candidate_pid_file")"
+          [[ "$final_pid" =~ ^[0-9]+$ ]]
+          [[ "$final_pid" != "$restarted_pid" ]]
+          kill -0 "$final_pid"
+          if kill -0 "$restarted_pid" 2>/dev/null; then
+            echo "::error::Pre-concurrency candidate PID $restarted_pid survived."
+            exit 1
+          fi
+          listener_count="$(
+            lsof -nP -iTCP:"$test_port" -sTCP:LISTEN -t \
+              | sort -u \
+              | wc -l \
+              | tr -d '[:space:]'
+          )"
+          [[ "$listener_count" == "1" ]]
+          final_health_version="$(
+            curl --fail --silent --show-error \
+              "http://127.0.0.1:${test_port}/api/v1/core/health" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])'
+          )"
+          [[ "$final_health_version" == "${RELEASE_TAG#v}" ]]
+
+          HOME="$runtime_home" BLUEARCH_CORE_HOME="$core_home" \
+            "$candidate_binary" stop --port "$test_port" --web-apps none
+          if kill -0 "$final_pid" 2>/dev/null; then
+            echo "::error::Final candidate PID $final_pid survived stop."
+            exit 1
+          fi
+          if lsof -nP -iTCP:"$test_port" -sTCP:LISTEN -t >/dev/null 2>&1; then
+            echo "::error::Port $test_port still has a listener after candidate stop."
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
